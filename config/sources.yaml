@@ -1,0 +1,168 @@
+# News sources for the collector (`python -m qt861 collect run`).
+#
+# Every source keeps two clocks per item: the time the source says it published, and the
+# time this system first saw it. Intervals are in seconds.
+#
+# `verified` is the last date a person confirmed the address returns a valid feed.
+# Sources without it have not been checked; the first run on the collection machine
+# (`python -m qt861 collect check`) tells you whether they work.
+
+http:
+  # Generic on purpose. sec.gov asks automated clients to name a contact in the
+  # User-Agent; if its feeds return 403, set QT861_USER_AGENT on the collection machine.
+  user_agent: "Mozilla/5.0 (compatible; feed-collector/0.1)"
+  connect_timeout: 10
+  read_timeout: 30
+
+defaults:
+  interval_seconds: 300
+
+sources:
+  # ---------------------------------------------------------------- crypto media
+  - id: cointelegraph
+    kind: rss
+    name: Cointelegraph
+    category: media
+    url: https://cointelegraph.com/rss
+    lang: en
+    verified: "2026-12-09"
+  - id: theblock
+    kind: rss
+    name: The Block
+    category: media
+    url: https://www.theblock.co/rss.xml
+    lang: en
+    verified: "2026-12-09"
+  - id: decrypt
+    kind: rss
+    name: Decrypt
+    category: media
+    url: https://decrypt.co/feed
+    lang: en
+    verified: "2026-12-09"
+  - id: bitcoin_magazine
+    kind: rss
+    name: Bitcoin Magazine
+    category: media
+    url: https://bitcoinmagazine.com/feed
+    lang: en
+    verified: "2026-12-09"
+  - id: coindesk
+    kind: rss
+    name: CoinDesk
+    category: media
+    url: https://www.coindesk.com/arc/outboundfeeds/rss/
+    lang: en
+    note: "not verified: the check on 2026-12-09 failed from the cloud environment"
+
+  # ------------------------------------------------------ official announcements
+  - id: fed_press
+    kind: rss
+    name: Federal Reserve press releases
+    category: official
+    url: https://www.federalreserve.gov/feeds/press_all.xml
+    interval_seconds: 600
+    lang: en
+    verified: "2026-12-09"
+  - id: fed_speeches
+    kind: rss
+    name: Federal Reserve speeches
+    category: official
+    url: https://www.federalreserve.gov/feeds/speeches.xml
+    interval_seconds: 900
+    lang: en
+    verified: "2026-12-09"
+  - id: fed_testimony
+    kind: rss
+    name: Federal Reserve testimony
+    category: official
+    url: https://www.federalreserve.gov/feeds/testimony.xml
+    interval_seconds: 1800
+    lang: en
+    verified: "2026-12-09"
+  - id: sec_press
+    kind: rss
+    name: SEC press releases
+    category: official
+    url: https://www.sec.gov/news/pressreleases.rss
+    interval_seconds: 600
+    lang: en
+    verified: "2026-12-09"
+  - id: sec_speeches
+    kind: rss
+    name: SEC speeches and statements
+    category: official
+    url: https://www.sec.gov/news/speeches-statements.rss
+    interval_seconds: 900
+    lang: en
+    verified: "2026-12-09"
+  - id: sec_litigation
+    kind: rss
+    name: SEC litigation releases
+    category: official
+    url: https://www.sec.gov/enforcement-litigation/litigation-releases/rss
+    interval_seconds: 1800
+    lang: en
+    verified: "2026-12-09"
+
+  # ------------------------------------------------------------- key people
+  - id: trumps_truth
+    kind: rss
+    name: Trump's Truth (Truth Social archive)
+    category: person
+    url: https://trumpstruth.org/feed
+    interval_seconds: 300
+    lang: en
+    verified: "2026-12-09"
+  - id: arthur_hayes
+    kind: rss
+    name: Arthur Hayes newsletter
+    category: person
+    url: https://cryptohayes.substack.com/feed
+    interval_seconds: 3600
+    lang: en
+    verified: "2026-12-09"
+  - id: lyn_alden
+    kind: rss
+    name: Lyn Alden
+    category: person
+    url: https://www.lynalden.com/feed/
+    interval_seconds: 3600
+    lang: en
+    verified: "2026-12-09"
+
+  # ------------------------------------------------------------- news indexes
+  - id: gdelt_bitcoin
+    kind: gdelt
+    name: GDELT DOC 2.0, bitcoin
+    category: index
+    query: bitcoin
+    timespan_minutes: 60
+    interval_seconds: 900
+    max_records: 250
+    note: "titles and links only; the live response shape is not verified yet"
+
+  # ------------------------------------------------------- Chinese flash news
+  - id: blockbeats_flash
+    kind: blockbeats
+    name: BlockBeats newsflash (律动快讯)
+    category: flash
+    url: https://api.theblockbeats.news/v1/open-api/open-flash
+    lang: cn
+    interval_seconds: 120
+    type: push
+    size: 50
+    pages: 2
+    note: "endpoint taken from the open-source BlockBeats MCP client; no published pricing"
+
+  # ----------------------------------------------------------------------- X
+  # Needs X_BEARER_TOKEN (pay-per-use API). Without it the source is skipped.
+  - id: x_btc
+    kind: x
+    name: X watch list (Bitcoin)
+    category: social
+    interval_seconds: 180
+    watchlist: watchlists/btc_x.yaml
+    query_suffix: "-is:retweet -is:reply"
+    max_query_length: 512
+    bootstrap_hours: 24

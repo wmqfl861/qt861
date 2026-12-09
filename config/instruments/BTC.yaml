@@ -1,0 +1,68 @@
+# Bitcoin. Every instrument is one file like this; the code is shared.
+code: BTC
+name: Bitcoin
+asset_class: crypto
+enabled: true
+
+# Trading sessions used to schedule the AI synthesis. Bitcoin trades around the clock.
+# Other instruments list weekly sessions instead, see docs/architecture.md.
+sessions: always
+
+# Research prices come from exchange data with real volume (plan: Binance public data).
+research_price:
+  source: binance
+  market: spot
+  symbol: BTCUSDT
+  interval: 1m
+
+# USD references to watch the USDT/USD basis (stablecoin de-peg risk).
+reference_prices:
+  - {source: coinbase, symbol: BTC-USD}
+  - {source: kraken, symbol: XBTUSD}
+
+derivatives:
+  binance_um_symbol: BTCUSDT   # funding rate, open interest, long/short ratios
+  deribit_dvol_currency: BTC   # implied volatility index
+
+# Filled in by the local MT5 agent: the broker's symbol for this instrument.
+broker:
+  symbol: BTCUSD
+
+news:
+  # Items from general sources are routed to this instrument when they mention one of
+  # these words (case-insensitive). Crypto-native sources count as relevant anyway.
+  keywords: [bitcoin, btc, "比特币", crypto, "加密", stablecoin, "稳定币", etf, "spot etf",
+             microstrategy, saylor, coinbase, binance, tether, usdt, "fed", "fomc",
+             "federal reserve", "美联储", "interest rate", "利率", inflation, cpi, sec,
+             treasury, "tariff", "关税"]
+  sources_always_relevant: [cointelegraph, theblock, decrypt, bitcoin_magazine, coindesk,
+                            blockbeats_flash, x_btc, gdelt_bitcoin]
+
+calendar:
+  currencies: [USD]
+  min_importance: 2
+
+cftc:
+  name_like: BITCOIN
+  primary_market: "BITCOIN - CHICAGO MERCANTILE EXCHANGE"
+
+fred_series: [DFF, DGS10, DFII10, T10YIE, DTWEXBGS, WALCL, RRPONTSYD, CPIAUCSL, PAYEMS, UNRATE, M2SL]
+
+# Shared macro threads (computed once for all instruments when more are added).
+macro_threads: [rates_path, dollar, risk_appetite, geopolitics]
+
+# Starting narrative threads for LIVE runs only. Replays start empty so that the
+# pipeline discovers its own themes and no hindsight about what mattered leaks in.
+thread_seeds:
+  - {key: rates_path, title: "利率路径与美联储政策", scope: macro}
+  - {key: etf_flows, title: "现货 ETF 资金流", scope: BTC}
+  - {key: corporate_treasury, title: "企业增持与融资", scope: BTC}
+  - {key: regulation, title: "监管与立法", scope: BTC}
+  - {key: exchange_stablecoin_risk, title: "交易所与稳定币风险", scope: BTC}
+  - {key: miners_supply, title: "矿工与链上供给", scope: BTC}
+
+signals:
+  horizons: [1d, 1w, 1m]
+  # A signal is valid until this long after its decision time; after that the MT5 side
+  # must treat it as stale (the pipeline has stopped).
+  valid_hours: 8
