@@ -107,3 +107,16 @@ def test_calendar_history_import_uses_schedule_lead(tmp_path):
     frame = cal.load_calendar(tmp_path)
     assert len(cal.upcoming_events(frame, ts("2025-06-15 00:00"), hours=24 * 5)) == 1  # within the 7-day lead
     assert cal.upcoming_events(frame, ts("2025-06-10 00:00"), hours=24 * 9).empty
+
+
+def test_calendar_accepts_server_time_with_a_clock(tmp_path):
+    from qt861.macro.calendar import load_calendar, merge_exports
+    from qt861.market.broker import ServerClock
+
+    path = tmp_path / "cal.csv"
+    path.write_text("value_id,event_name,currency,importance,time_server,forecast\n"
+                    "7,Nonfarm Payrolls,USD,high,2026.01.09 15:30,50\n")
+    merge_exports(tmp_path, [path], imported_at=ts("2026-01-05 00:00"), clock=ServerClock("ny_close"))
+    calendar = load_calendar(tmp_path)
+    assert calendar["time_utc"].tolist() == ["2026-01-09T13:30:00.000Z"]
+    assert calendar["importance"].tolist() == [3.0]

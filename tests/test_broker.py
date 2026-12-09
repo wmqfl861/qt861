@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from qt861.config import load_instruments
+from qt861.market.broker import (
+    ServerClock,
+    ServerTimeError,
+    import_folder,
+    latest_spec,
+    read_server_time,
+    verify_clock,
+)
+from qt861.market.calibrate import calibrate, cost_model
+from qt861.market.snapshot import MarketView
+from qt861.market.store import SeriesKey, load_bars, load_series, write_parquet
+
+from conftest import ts
+
+BTC = load_instruments(Path(__file__).parents[1] / "config")["BTC"]
+POINT = 0.01
+SPREAD_POINTS = 1500  # 15 USD
+
+
+def exchange_bars(start: str, minutes: int, seed: int = 1) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    times = pd.date_range(ts(start), periods=minutes, freq="1min").astype("datetime64[ms, UTC]")
+    close = 50_000 * np.exp(np.cumsum(rng.normal(0, 0.0008, minutes)))
+    return pd.DataFrame({
+        "open_time": times, "open": close, "high": close * 1.0005, "low": close * 0.9995,
+        "close": close, "volume": 1.0, "quote_volume": close, "count": 10,
+        "taker_buy_volume": 0.5, "taker_buy_quote_volume": close / 2,
+    })
+
+
+def store_exchange(market_dir: Path, bars: pd.DataFrame) -> None:
+    key = SeriesKey("binance", "spot", "klines", "BTCUSDT", "1m")
+    for day, part in bars.groupby(bars["open_time"].dt.strftime("%Y-%m-%d")):
+        write_parquet(key.folder(market_dir) / f"{day}.parquet", part.reset_index(drop=True))
+
+
+def epoch_ms(times: pd.Series) -> pd.Series:
+    return (times - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(milliseconds=1)
+
+
+def write_broker_export(folder: Path, bars: pd.DataFrame, offset_hours: int) -> None:
+    """What the MT5 agent writes: server-time epoch seconds, bid-based bars, spread in points."""
+    folder.mkdir(parents=True, exist_ok=True)
+    server = bars["open_time"] + pd.Timedelta(hours=offset_hours)
+    bid = bars["close"] - SPREAD_POINTS * POINT / 2
+    pd.DataFrame({
+        "time": epoch_ms(server) // 1000,
+        "open": bid, "high": bid + 5, "low": bid - 5, "close": bid,
+        "tick_volume": 30, "spread": SPREAD_POINTS, "real_volume": 0,
+    }).to_csv(folder / "BTCUSD_M1_202601.csv", index=False)
+    ticks = bars.iloc[::10]
+    server_ms = epoch_ms(ticks["open_time"] + pd.Timedelta(hours=offset_hours))
+    pd.DataFrame({"time_msc": server_ms, "bid": ticks["close"] - 7.5, "ask": ticks["close"] + 7.5,
+                  "last": 0, "volume": 0, "flags": 6}).to_csv(folder / "BTCUSD_ticks_202601.csv", index=False)
+    (folder / "BTCUSD_spec.json").write_text(json.dumps({"name": "BTCUSD", "point": POINT, "digits": 2}))
+    measured = pd.Timestamp(bars["open_time"].iloc[-1])
+    pd.DataFrame({
+        "measured_at_utc": [measured.isoformat()],
+        "server_epoch": [int((measured + pd.Timedelta(hours=offset_hours, seconds=3)).timestamp())],
+        "symbol": ["BTCUSD"],
+    }).to_csv(folder / "server_time.csv", index=False)
+
+
+# ----------------------------------------------------------------- server time
+
+
+def test_server_clock_rules():
+    ny = ServerClock("ny_close")
+    assert ny.offset_at(ts("2026-01-15 00:00")).total_seconds() == 2 * 3600
+    assert ny.offset_at(ts("2026-07-15 00:00")).total_seconds() == 3 * 3600
+    server = pd.Series(pd.to_datetime(["2026-01-15 02:00", "2026-07-15 03:00"]))
+    assert ny.to_utc(server).tolist() == [pd.Timestamp("2026-01-15 00:00", tz="UTC"),
+                                         pd.Timestamp("2026-07-15 00:00", tz="UTC")]
+    assert ServerClock("+03:00").to_utc(server).iloc[0] == pd.Timestamp("2026-01-14 23:00", tz="UTC")
+    with pytest.raises(KeyError):  # ZoneInfoNotFoundError is a KeyError
+        ServerClock("Not/AZone")
+
+
+def test_measured_offsets_must_agree_with_the_rule(tmp_path):
+    path = tmp_path / "server_time.csv"
+    winter = int(ts("2026-01-15 12:00").timestamp())
+    path.write_text(
+        "measured_at_utc,server_epoch,symbol\n"
+        f"2026-01-15T12:00:00Z,{winter + 7200 + 4},BTCUSD\n"      # UTC+2, a 4 s old tick
+        f"2026-01-15T13:00:00Z,{winter + 7200 - 9 * 3600 - 37 * 60},EURUSD\n"  # stale tick: ignored
+    )
+    measurements = read_server_time(path)
+    checks = verify_clock(ServerClock("ny_close"), measurements)
+    assert [c.ok for c in checks] == [True, True] and checks[1].stale
+    with pytest.raises(ServerTimeError, match="UTC\\+03:00"):
+        verify_clock(ServerClock("+03:00"), measurements)
+
+
+# ---------------------------------------------------------------- import/calib
+
+
+def test_import_and_calibrate_end_to_end(tmp_path):
+    market_dir = tmp_path / "market"
+    bars = exchange_bars("2026-01-12 00:00", 3 * 1440)
+    store_exchange(market_dir, bars)
+    drop = tmp_path / "imports" / "broker"
+    write_broker_export(drop, bars, offset_hours=2)
+
+    report = import_folder(drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-16 00:00"))
+    assert report.files == 3 and report.bars == 3 * 1440 and report.checks == 1
+    assert [p.name for p in drop.glob("*.csv")] == ["server_time.csv"]  # the rest moved to imported/
+    assert (market_dir / "broker/mt5/server_time.parquet").is_file()
+    stored = load_bars(market_dir, source="broker", market="mt5", symbol="BTCUSD")
+    assert stored["open_time"].iloc[0] == pd.Timestamp("2026-01-12 00:00", tz="UTC")
+    assert latest_spec(market_dir, "BTCUSD")["point"] == POINT
+    ticks = load_series(SeriesKey("broker", "mt5", "ticks", "BTCUSD"), market_dir, "time")
+    assert len(ticks) == len(bars.iloc[::10])
+
+    model = calibrate(market_dir, BTC, now=ts("2026-01-16 00:00"))
+    assert model["best_lag_minutes"] == 0 and model["time_alignment_ok"]
+    assert model["basis_bps"]["p50"] == pytest.approx(0, abs=0.01)  # mid = exchange price
+    assert model["spread_bps"]["p50"] == pytest.approx(15 / 50_000 * 1e4, rel=0.2)
+    assert model["enough_history"] is False
+    cost = cost_model(market_dir, "BTC")
+    assert cost["cost_bps_per_side"] == pytest.approx(model["tick_spread_bps"]["p50"] / 2 + 1, abs=1e-3)
+    assert cost["source"].startswith("calibrated")
+
+
+def test_wrong_server_time_shows_up_as_a_lag(tmp_path):
+    market_dir = tmp_path / "market"
+    bars = exchange_bars("2026-01-12 00:00", 2 * 1440, seed=3)
+    store_exchange(market_dir, bars)
+    drop = tmp_path / "drop"
+    write_broker_export(drop, bars, offset_hours=3)  # the broker really runs UTC+3
+    (drop / "server_time.csv").unlink()  # no measurement to stop the import
+    import_folder(drop, market_dir, ServerClock("+02:00"))
+    model = calibrate(market_dir, BTC)
+    assert abs(model["best_lag_minutes"]) == 60 and model["time_alignment_ok"] is False
+
+
+def test_cost_model_default_without_calibration(tmp_path):
+    cost = cost_model(tmp_path, "BTC", default_bps=4)
+    assert cost["cost_bps_per_side"] == 4 and cost["source"].startswith("default")
+
+
+# --------------------------------------------------------------------- snapshot
+
+
+def test_snapshot_uses_only_closed_bars(tmp_path):
+    market_dir = tmp_path / "market"
+    bars = exchange_bars("2026-01-01 00:00", 10 * 1440)
+    store_exchange(market_dir, bars)
+    as_of = ts("2026-01-08 12:00")
+    view = MarketView(market_dir, BTC, as_of, as_of)
+    snap = view.snapshot(as_of)
+    closed = bars[bars["open_time"] + pd.Timedelta(minutes=1) <= pd.Timestamp(as_of)]
+    assert snap["price"] == pytest.approx(round(float(closed["close"].iloc[-1]), 2))
+    later = view.snapshot(ts("2026-01-08 12:00:30"))
+    assert later["price"] == snap["price"]  # the 12:00 bar has not closed 30 s later
+    assert set(snap["return_pct"]) == {"4h", "1d", "3d", "1w", "1m"}
+    assert snap["return_pct"]["1m"] is None  # not enough history for a month
+    assert snap["derivatives"] == {} and snap["usd_reference"] == {}

@@ -22,7 +22,7 @@ import pandas as pd
 
 from ..clock import UTC, from_iso, to_iso
 
-REQUIRED = ("value_id", "event_name", "time_utc")
+REQUIRED = ("value_id", "event_name")
 COLUMNS = (
     "value_id", "event_id", "event_code", "event_name", "country_code", "currency",
     "importance", "time_utc", "period", "revision", "actual", "forecast", "previous",
@@ -38,13 +38,26 @@ def calendar_path(macro_dir: Path) -> Path:
     return Path(macro_dir) / "calendar" / "mt5_calendar.parquet"
 
 
-def read_export(path: str | os.PathLike) -> pd.DataFrame:
-    """Read one exported CSV into the canonical columns."""
+def read_export(path: str | os.PathLike, clock=None) -> pd.DataFrame:
+    """Read one exported CSV into the canonical columns.
+
+    MT5 calendar functions work in trade-server time. The agent may write ``time_utc``
+    itself, or pass the raw ``time_server`` and let ``clock`` (a
+    :class:`qt861.market.broker.ServerClock`) convert it.
+    """
     frame = pd.read_csv(path, dtype=str, keep_default_na=False)
     frame.columns = [column.strip().lower() for column in frame.columns]
     missing = [column for column in REQUIRED if column not in frame.columns]
+    if "time_utc" not in frame.columns and "time_server" not in frame.columns:
+        missing.append("time_utc (or time_server)")
     if missing:
         raise ValueError(f"{path}: missing column(s) {', '.join(missing)}")
+    if "time_utc" not in frame.columns or (frame["time_utc"] == "").all():
+        if clock is None:
+            raise ValueError(f"{path}: only time_server given, and no server clock to convert it")
+        server = pd.to_datetime(frame["time_server"].str.replace(".", "-", regex=False), format="mixed")
+        frame["time_utc"] = clock.to_utc(server).map(lambda t: "" if pd.isna(t) else t.isoformat())
+        frame = frame[frame["time_utc"] != ""]
     for column in COLUMNS:
         if column not in frame.columns:
             frame[column] = ""
@@ -76,7 +89,7 @@ def _importance(value) -> float:
 
 
 def merge_exports(
-    macro_dir: Path, files: list[Path], *, imported_at: datetime, live: bool = True
+    macro_dir: Path, files: list[Path], *, imported_at: datetime, live: bool = True, clock=None
 ) -> int:
     """Merge exported files into the table. Returns how many rows changed or were added.
 
@@ -86,7 +99,7 @@ def merge_exports(
     """
     target = calendar_path(macro_dir)
     current = pd.read_parquet(target) if target.is_file() else None
-    incoming = pd.concat([read_export(path) for path in files], ignore_index=True)
+    incoming = pd.concat([read_export(path, clock) for path in files], ignore_index=True)
     incoming = incoming.drop_duplicates("value_id", keep="last")
     stamp = to_iso(imported_at)
     incoming["first_imported_at"] = stamp if live else ""

@@ -6,6 +6,8 @@ market:
   # research environment can only reach the same bucket through the S3 address:
   #   https://s3-ap-northeast-1.amazonaws.com/data.binance.vision
   binance_archive_url: https://data.binance.vision
+  # Listing the archive uses the bucket's S3 address (the download site's index does too).
+  binance_archive_list_url: https://s3-ap-northeast-1.amazonaws.com/data.binance.vision
   binance_spot_api: https://api.binance.com
   binance_um_api: https://fapi.binance.com
   coinbase_api: https://api.exchange.coinbase.com
@@ -19,6 +21,14 @@ market:
     - {market: um, dataset: metrics, symbol: BTCUSDT, start: "2020-09"}
   # Live sync: how far back REST requests reach on the first run.
   live_bootstrap_days: 3
+
+broker:
+  # Folder name for the broker's data under market/broker/.
+  name: mt5
+  # Broker server clock: ny_close (New York time + 7 h, i.e. UTC+2 winter / UTC+3 summer,
+  # the most common MT5 setup), a fixed offset such as "+02:00", or a zone name such as
+  # Europe/Athens. Imports stop when the agent's measured offsets disagree.
+  server_tz: ny_close
 
 ai:
   # Model per role. Live runs use the current models. Replays name their own models.

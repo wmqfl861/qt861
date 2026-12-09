@@ -339,7 +339,11 @@ def cmd_macro_calendar(ctx: Context) -> int:
     if not files:
         print(f"no CSV files in {folder}")
         return 0
-    changed = merge_exports(ctx.paths.macro, files, imported_at=utc_now(), live=not ctx.args.history)
+    from .market.broker import ServerClock
+
+    clock = ServerClock(ctx.settings.get("broker.server_tz", "ny_close"))
+    changed = merge_exports(ctx.paths.macro, files, imported_at=utc_now(), live=not ctx.args.history,
+                            clock=clock)
     print(f"{len(files)} file(s), {changed} row(s) added or changed")
     if ctx.args.archive:
         done = folder / "imported"

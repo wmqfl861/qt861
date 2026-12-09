@@ -1,0 +1,204 @@
+"""Market state as it was knowable at a decision time.
+
+The AI synthesis gets a compact snapshot of prices and derivatives at ``as_of``; a replay
+gets exactly the same snapshot it would have got live. Only data that existed at
+``as_of`` is used: a bar counts once it has closed, a futures statistic five minutes after
+its timestamp, a funding rate at its settlement time.
+
+:class:`MarketView` loads a time range once and then answers many ``snapshot(as_of)``
+calls, which is what a replay needs; the live pipeline makes one view per run.
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+
+from .store import INTERVALS, SeriesKey, load_bars, load_series
+
+LOOKBACK = timedelta(days=35)
+METRICS_DELAY = pd.Timedelta(minutes=5)
+#: Older values are left out of a snapshot rather than shown as if current.
+FRESH = pd.Timedelta(minutes=60)
+FUNDING_STALE = pd.Timedelta(hours=24)
+
+
+def _pct(new: float | None, old: float | None) -> float | None:
+    if new is None or old is None or not old or any(map(_nan, (new, old))):
+        return None
+    return round((new / old - 1) * 100, 3)
+
+
+def _nan(value) -> bool:
+    return value is None or (isinstance(value, float) and math.isnan(value))
+
+
+def _round(value, digits: int = 4):
+    if value is None or _nan(value):
+        return None
+    return round(float(value), digits)
+
+
+class MarketView:
+    def __init__(self, market_dir, instrument, start: datetime, end: datetime) -> None:
+        self.instrument = instrument
+        lo, hi = start - LOOKBACK, end + timedelta(minutes=1)
+        price = instrument.research_price
+        self.interval = price.get("interval", "1m")
+        self.bars = load_bars(market_dir, source=price.get("source", "binance"),
+                              market=price.get("market", "spot"), symbol=price["symbol"],
+                              interval=self.interval, start=lo, end=hi)
+        der = instrument.derivatives
+        empty = pd.DataFrame()
+        self.perp = empty
+        self.funding = empty
+        self.metrics = empty
+        self.dvol = empty
+        if der.get("binance_um_symbol"):
+            symbol = der["binance_um_symbol"]
+            self.perp = load_bars(market_dir, market="um", symbol=symbol, start=lo, end=hi)
+            self.funding = load_series(SeriesKey("binance", "um", "fundingRate", symbol), market_dir,
+                                       "calc_time", start=lo - timedelta(days=7), end=hi)
+            self.metrics = load_series(SeriesKey("binance", "um", "metrics", symbol), market_dir,
+                                       "create_time", start=lo, end=hi)
+        if der.get("deribit_dvol_currency"):
+            key = SeriesKey("deribit", "index", "dvol", der["deribit_dvol_currency"], "1m")
+            self.dvol = load_series(key, market_dir, "open_time", start=lo, end=hi)
+        self.references = {}
+        for ref in instrument.reference_prices:
+            key = SeriesKey(ref["source"], "spot", "klines", ref["symbol"], ref.get("interval", "1m"))
+            self.references[f"{ref['source']}:{ref['symbol']}"] = load_series(
+                key, market_dir, "open_time", start=lo, end=hi)
+        self._closes = self._close_series(self.bars, self.interval)
+
+    @staticmethod
+    def _close_series(bars: pd.DataFrame, interval: str) -> pd.Series:
+        """Close prices indexed by the time each bar became known (its close)."""
+        if bars.empty:
+            return pd.Series(dtype="float64")
+        known = bars["open_time"] + pd.Timedelta(INTERVALS[interval])
+        return pd.Series(bars["close"].to_numpy(), index=pd.DatetimeIndex(known)).sort_index()
+
+    def price_at(self, as_of: datetime) -> float | None:
+        closes = self._closes[: pd.Timestamp(as_of)]
+        return float(closes.iloc[-1]) if len(closes) else None
+
+    def snapshot(self, as_of: datetime) -> dict:
+        t = pd.Timestamp(as_of)
+        closes = self._closes[:t]
+        out: dict = {"as_of": t.isoformat(), "instrument": self.instrument.code}
+        if closes.empty:
+            out["price"] = None
+            out["note"] = "no exchange bars before as_of"
+            return out
+        last = float(closes.iloc[-1])
+        out["price"] = _round(last, 2)
+        out["price_age_minutes"] = _round((t - closes.index[-1]).total_seconds() / 60, 1)
+
+        def back(delta: timedelta) -> float | None:
+            prior = closes[: t - pd.Timedelta(delta)]
+            return float(prior.iloc[-1]) if len(prior) else None
+
+        out["return_pct"] = {
+            name: _pct(last, back(delta))
+            for name, delta in (("4h", timedelta(hours=4)), ("1d", timedelta(days=1)),
+                                ("3d", timedelta(days=3)), ("1w", timedelta(weeks=1)),
+                                ("1m", timedelta(days=30)))
+        }
+        hourly = closes[t - pd.Timedelta(days=30):].resample("1h").last().dropna()
+        rets = np.log(hourly).diff().dropna()
+        out["realized_vol_annual_pct"] = {
+            "1d": _round(rets[-24:].std(ddof=0) * math.sqrt(24 * 365) * 100, 2) if len(rets) >= 12 else None,
+            "1w": _round(rets[-168:].std(ddof=0) * math.sqrt(24 * 365) * 100, 2) if len(rets) >= 48 else None,
+        }
+        week = closes[t - pd.Timedelta(days=7):]
+        month = closes[t - pd.Timedelta(days=30):]
+        out["range_position"] = {
+            "1w": _round((last - week.min()) / (week.max() - week.min()), 3) if week.max() > week.min() else None,
+            "1m": _round((last - month.min()) / (month.max() - month.min()), 3) if month.max() > month.min() else None,
+        }
+        out["volume"] = self._volume(t)
+        out["derivatives"] = self._derivatives(t, last)
+        out["usd_reference"] = self._references(t, last)
+        return out
+
+    def _volume(self, t: pd.Timestamp) -> dict | None:
+        bars = self.bars
+        if bars.empty or "quote_volume" not in bars:
+            return None
+        known = bars[bars["open_time"] + pd.Timedelta(INTERVALS[self.interval]) <= t]
+        recent = known[known["open_time"] >= t - pd.Timedelta(days=1)]
+        month = known[known["open_time"] >= t - pd.Timedelta(days=30)]
+        if recent.empty or month.empty:
+            return None
+        daily = month.set_index("open_time")["quote_volume"].resample("1D").sum()
+        daily = daily[daily > 0]
+        last_day = float(recent["quote_volume"].sum())
+        z = None
+        if len(daily) >= 10 and daily.std(ddof=0) > 0:
+            z = (last_day - daily.mean()) / daily.std(ddof=0)
+        taker = None
+        if "taker_buy_volume" in recent and recent["volume"].sum() > 0:
+            taker = float(recent["taker_buy_volume"].sum() / recent["volume"].sum())
+        return {"quote_volume_24h": _round(last_day, 0), "volume_z_vs_30d": _round(z, 2),
+                "taker_buy_share_24h": _round(taker, 3)}
+
+    def _derivatives(self, t: pd.Timestamp, spot: float) -> dict:
+        out: dict = {}
+        if not self.funding.empty:
+            known = self.funding[self.funding["calc_time"] <= t]
+            if not known.empty and t - known["calc_time"].iloc[-1] > FUNDING_STALE:
+                out["funding_note"] = f"latest funding rate is from {known['calc_time'].iloc[-1]}: stale, left out"
+                known = known.iloc[0:0]
+            if not known.empty:
+                rate = float(known["last_funding_rate"].iloc[-1])
+                week = known[known["calc_time"] > t - pd.Timedelta(days=7)]["last_funding_rate"]
+                interval = known["funding_interval_hours"].iloc[-1]
+                interval = float(interval) if pd.notna(interval) and interval else 8.0
+                out["funding_rate"] = _round(rate, 6)
+                out["funding_annual_pct"] = _round(rate * (24 / interval) * 365 * 100, 2)
+                out["funding_7d_mean"] = _round(week.mean(), 6) if len(week) else None
+        if not self.metrics.empty:
+            known = self.metrics[self.metrics["create_time"] + METRICS_DELAY <= t]
+            if not known.empty and t - known["create_time"].iloc[-1] > FRESH:
+                known = known.iloc[0:0]
+            if not known.empty:
+                row = known.iloc[-1]
+                oi = row.get("sum_open_interest_value")
+
+                def oi_back(delta):
+                    prior = known[known["create_time"] <= row["create_time"] - pd.Timedelta(delta)]
+                    return float(prior["sum_open_interest_value"].iloc[-1]) if len(prior) else None
+
+                out["open_interest_usd"] = _round(oi, 0)
+                out["open_interest_change_pct"] = {
+                    "1d": _pct(oi, oi_back(timedelta(days=1))), "1w": _pct(oi, oi_back(timedelta(weeks=1)))}
+                out["top_trader_long_short_accounts"] = _round(row.get("count_toptrader_long_short_ratio"), 3)
+                out["top_trader_long_short_positions"] = _round(row.get("sum_toptrader_long_short_ratio"), 3)
+                out["all_accounts_long_short"] = _round(row.get("count_long_short_ratio"), 3)
+                out["taker_buy_sell_ratio"] = _round(row.get("sum_taker_long_short_vol_ratio"), 3)
+        if not self.perp.empty:
+            perp = self._close_series(self.perp, "1m")[:t]
+            if len(perp) and t - perp.index[-1] <= FRESH:
+                out["perp_premium_bps"] = _round((float(perp.iloc[-1]) / spot - 1) * 1e4, 2)
+        if not self.dvol.empty:
+            dvol = self._close_series(self.dvol, "1m")[:t]
+            if len(dvol) and t - dvol.index[-1] <= FRESH:
+                week = dvol[: t - pd.Timedelta(days=7)]
+                out["dvol"] = _round(dvol.iloc[-1], 2)
+                out["dvol_change_1w"] = _round(float(dvol.iloc[-1]) - float(week.iloc[-1]), 2) if len(week) else None
+        return out
+
+    def _references(self, t: pd.Timestamp, spot: float) -> dict:
+        out = {}
+        for name, frame in self.references.items():
+            if frame.empty:
+                continue
+            closes = self._close_series(frame, "1m")[:t]
+            if len(closes) and (t - closes.index[-1]) <= FRESH:
+                out[name] = {"price": _round(closes.iloc[-1], 2),
+                             "usdt_basis_bps": _round((spot / float(closes.iloc[-1]) - 1) * 1e4, 2)}
+        return out
