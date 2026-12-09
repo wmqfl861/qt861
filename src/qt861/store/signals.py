@@ -289,6 +289,15 @@ class SignalStore:
         ).fetchall()
         return [_to_row(row) for row in found]
 
+    def has_run(self, instrument: str, kind: str, as_of: datetime, mode: str) -> bool:
+        """Whether a run for this decision is already frozen (re-runs must not write twice)."""
+        row = self._conn.execute(
+            """SELECT 1 FROM signal_runs WHERE instrument = ? AND kind = ? AND as_of = ? AND mode = ?
+               LIMIT 1""",
+            (instrument, kind, to_iso(as_of), mode),
+        ).fetchone()
+        return row is not None
+
     def latest_live(
         self, instrument: str, now: datetime | None = None, *, kind: str | None = None
     ) -> list[SignalRow]:

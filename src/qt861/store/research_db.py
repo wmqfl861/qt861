@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -199,8 +200,11 @@ class ResearchStore:
         self.path = Path(path)
         if str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+        # Model calls run in worker threads and log from there: one connection, one lock.
+        self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None,
+                                     check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._init_schema()
@@ -230,14 +234,15 @@ class ResearchStore:
 
     @contextmanager
     def tx(self) -> Iterator[None]:
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
-        else:
-            self._conn.execute("COMMIT")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
 
     # ---------------------------------------------------------------- llm calls
 
@@ -245,10 +250,11 @@ class ResearchStore:
         fields.setdefault("batch", 0)
         columns = ", ".join(fields)
         marks = ", ".join("?" for _ in fields)
-        cursor = self._conn.execute(
-            f"INSERT INTO llm_calls ({columns}) VALUES ({marks})", tuple(fields.values())
-        )
-        return int(cursor.lastrowid)
+        with self._lock:
+            cursor = self._conn.execute(
+                f"INSERT INTO llm_calls ({columns}) VALUES ({marks})", tuple(fields.values())
+            )
+            return int(cursor.lastrowid)
 
     def spend(self, since: datetime | None = None, run_label: str | None = None) -> dict:
         clauses, params = ["ok = 1"], []
@@ -269,6 +275,10 @@ class ResearchStore:
     # -------------------------------------------------------------- extractions
 
     def save_extraction(self, row: dict) -> None:
+        with self._lock:
+            self._save_extraction(row)
+
+    def _save_extraction(self, row: dict) -> None:
         self._conn.execute(
             """INSERT OR IGNORE INTO extractions (
                    item_version_id, model, prompt_version, source_id, item_key, available_at,
@@ -390,6 +400,13 @@ class ResearchStore:
         ).fetchall()
         return {row["thread_key"]: _thread(row) for row in rows}
 
+    def thread_started(self, run_label: str, thread_key: str) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT MIN(as_of) AS t FROM thread_versions WHERE run_label = ? AND thread_key = ?",
+            (run_label, thread_key),
+        ).fetchone()
+        return from_iso(row["t"]) if row and row["t"] else None
+
     # -------------------------------------------------------------------- state
 
     def save_state(
@@ -450,6 +467,14 @@ class ResearchStore:
             (run_label, instrument, to_iso(start), to_iso(end), kind, kind),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def synth_attempts(self, run_label: str, instrument: str, kind: str, as_of: datetime) -> int:
+        row = self._conn.execute(
+            """SELECT COUNT(*) AS n FROM synth_runs WHERE run_label = ? AND instrument = ? AND kind = ?
+               AND as_of = ?""",
+            (run_label, instrument, kind, to_iso(as_of)),
+        ).fetchone()
+        return int(row["n"]) if row else 0
 
     def last_synth(self, run_label: str, instrument: str, kind: str) -> dict | None:
         row = self._conn.execute(

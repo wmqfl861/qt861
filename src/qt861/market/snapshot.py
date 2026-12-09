@@ -78,7 +78,8 @@ class MarketView:
     def _close_series(bars: pd.DataFrame, interval: str) -> pd.Series:
         """Close prices indexed by the time each bar became known (its close)."""
         if bars.empty:
-            return pd.Series(dtype="float64")
+            # A time index even when empty, so that slicing by a timestamp still works.
+            return pd.Series(dtype="float64", index=pd.DatetimeIndex([], tz="UTC"))
         known = bars["open_time"] + pd.Timedelta(INTERVALS[interval])
         return pd.Series(bars["close"].to_numpy(), index=pd.DatetimeIndex(known)).sort_index()
 

@@ -1,6 +1,7 @@
 # Bitcoin. Every instrument is one file like this; the code is shared.
 code: BTC
 name: Bitcoin
+name_zh: 比特币
 asset_class: crypto
 enabled: true
 

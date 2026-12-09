@@ -38,8 +38,20 @@ ai:
   rolling_effort: high
   daily_model: claude-fable-5-2
   daily_effort: high
+  # Narrative threads: assigns new events to threads and rewrites the threads they touch.
+  threads_model: claude-opus-5-5
+  threads_effort: medium
+  # Haiku 5.5 thinks by default; extraction is a simple reading task, so it is switched off.
+  extract_thinking_off: true
   # Signal fields are sampled this many times and the median is kept (plan: 3).
   signal_samples: 3
+  # Live spending cap per UTC day (USD). Once reached, cycles still write the code
+  # (bottom-up) signal but skip the model steps until the next day. Plan budget: about
+  # 350 USD a month in total, of which the AI share is about 200.
+  daily_budget_usd: 12
+  # The weekly drift check (rebuild of the state from the threads) runs with the daily
+  # synthesis on this weekday (0 = Monday ... 6 = Sunday).
+  rebuild_weekday: 6
   # Server-side fallback to another model when a request is declined. On in live runs;
   # always off in replays, where a newer model would leak hindsight into a clean window.
   live_fallbacks: true
@@ -50,6 +62,23 @@ ai:
   decay_half_life_hours: {intraday: 6, days: 48, weeks: 240, months: 720}
   # Source weights for the bottom-up aggregate (by source category).
   source_weights: {official: 1.0, media: 0.7, index: 0.4, social: 0.6, person: 0.8, flash: 0.6}
+  # Bottom-up score = tanh(net / scale): a net of 1.5 strong, credible, fresh items gives 0.76.
+  bottom_up_scale: 1.5
+
+signals:
+  # Hours a signal stays valid after its decision time (the instrument file can override):
+  # rolling and bottom-up runs every 4 hours, so 8 hours tolerates one missed run.
+  valid_hours: 8
+  valid_hours_daily: 26
+  # Extra places to write the signal table CSV, for example the MT5 terminal's
+  # MQL5/Files folder:  ["C:/Users/<you>/AppData/Roaming/MetaQuotes/Terminal/<id>/MQL5/Files/qt861"]
+  export_paths: []
+
+briefing:
+  # Time zone shown next to UTC in the daily briefing, e.g. Asia/Shanghai or Pacific/Auckland.
+  timezone: null
+  # Extra folders that receive a copy of each briefing (for example a synced folder).
+  copy_to: []
 
 schedule:
   rolling_every_hours: 4
@@ -66,5 +95,7 @@ replay:
   clean_window:
     extract_model: claude-haiku-4-5
     synth_model: claude-opus-4-6
+    synth_effort: high
+    threads_effort: medium
     start: "2025-09-01"
   backfill_delay_minutes: 15
