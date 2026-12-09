@@ -165,3 +165,26 @@ def test_snapshot_uses_only_closed_bars(tmp_path):
     assert set(snap["return_pct"]) == {"4h", "1d", "3d", "1w", "1m"}
     assert snap["return_pct"]["1m"] is None  # not enough history for a month
     assert snap["derivatives"] == {} and snap["usd_reference"] == {}
+
+
+def test_snapshot_uses_hourly_backfill_before_live_minutes(tmp_path):
+    market_dir = tmp_path / "market"
+    store_exchange(market_dir, exchange_bars("2026-01-01 00:00", 10 * 1440))
+
+    def series(start: str, periods: int, freq: str, value: float) -> pd.DataFrame:
+        times = pd.date_range(ts(start), periods=periods, freq=freq).astype("datetime64[ms, UTC]")
+        return pd.DataFrame({"open_time": times, "open": value, "high": value, "low": value, "close": value})
+
+    hourly = SeriesKey("deribit", "index", "dvol", "BTC", "1h")
+    write_parquet(hourly.folder(market_dir) / "2026-01.parquet", series("2026-01-01 00:00", 8 * 24 + 10, "1h", 45.0))
+    minute = SeriesKey("deribit", "index", "dvol", "BTC", "1m")
+    write_parquet(minute.folder(market_dir) / "2026-01.parquet", series("2026-01-08 10:00", 600, "1min", 50.0))
+    reference = SeriesKey("coinbase", "spot", "klines", "BTC-USD", "1h")
+    write_parquet(reference.folder(market_dir) / "2026-01.parquet", series("2026-01-01 00:00", 9 * 24, "1h", 50_000.0))
+    view = MarketView(market_dir, BTC, ts("2026-01-08 06:00"), ts("2026-01-08 12:00"))
+    early = view.snapshot(ts("2026-01-08 06:10"))
+    assert early["derivatives"]["dvol"] == 45.0  # the hourly backfill: the 05:00 bar closed at 06:00
+    assert early["usd_reference"]["coinbase:BTC-USD"]["price"] == 50_000.0
+    late = view.snapshot(ts("2026-01-08 12:00"))
+    assert late["derivatives"]["dvol"] == 50.0  # live 1-minute values take over
+    assert late["derivatives"]["dvol_change_1w"] == 5.0

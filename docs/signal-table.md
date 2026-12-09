@@ -45,7 +45,7 @@ conn = sqlite3.connect("file:C:/qt861-data/signals/signals.db?mode=ro", uri=True
 | `conviction` | 0 至 1 | 置信度 |
 | `event_risk` | 0 至 1，可为空 | 未来 72 小时已排期事件和尾部风险的高低 |
 | `regime` | 文本，可为空 | 行情驱动类型：`macro`（宏观驱动）、`narrative`（叙事驱动）、`leverage`（杠杆与清算驱动）、`calm`（平静） |
-| `valid_until` | UTC 时间 | 过了这个时刻，这一行就失效了（默认 `as_of` 之后 8 小时） |
+| `valid_until` | UTC 时间 | 过了这个时刻，这一行就失效了（`rolling` 和 `bottom_up` 默认 `as_of` 之后 8 小时，`daily` 26 小时，见 `config/settings.yaml` 的 `signals`） |
 | `mode` | 文本 | `live` 是实时研判当场写入的；`replay` 是回放产生的。执行侧只读 `live` |
 | `schema_version` | 整数 | 字段版本，当前为 1 |
 | `model_id` | 文本 | 研判实际使用的模型 |

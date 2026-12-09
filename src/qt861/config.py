@@ -360,7 +360,8 @@ class InstrumentConfig:
     name: str
     asset_class: str
     enabled: bool
-    #: "always" (24/7) or a list of weekly sessions, see :mod:`qt861.sessions`.
+    #: "always" (24/7). Weekly sessions for markets that close are not implemented yet
+    #: (docs/architecture.md, section 8).
     sessions: Any
     research_price: dict
     reference_prices: tuple[dict, ...]
@@ -384,6 +385,13 @@ class InstrumentConfig:
         return tuple(self.signals.get("horizons") or ("1d", "1w", "1m"))
 
 
+def _sessions(path, value):
+    if value != "always":
+        raise ConfigError(f"{path}: sessions must be 'always' for now; weekly sessions for markets "
+                          "that close are not implemented yet (docs/architecture.md, section 8)")
+    return value
+
+
 def load_instrument(path: str | os.PathLike) -> InstrumentConfig:
     path = Path(path)
     raw = read_yaml(path) or {}
@@ -400,7 +408,7 @@ def load_instrument(path: str | os.PathLike) -> InstrumentConfig:
         name=str(raw.get("name") or code),
         asset_class=str(raw.get("asset_class") or "other"),
         enabled=bool(raw.get("enabled", True)),
-        sessions=raw.get("sessions", "always"),
+        sessions=_sessions(path, raw.get("sessions", "always")),
         research_price=research_price,
         reference_prices=tuple(raw.get("reference_prices") or ()),
         derivatives=dict(raw.get("derivatives") or {}),

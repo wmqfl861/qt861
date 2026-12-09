@@ -51,4 +51,4 @@ ignore = ["E501", "B008", "UP017"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["qt861"]
-known-local-folder = ["conftest"]
+known-local-folder = ["conftest", "ai_fakes"]

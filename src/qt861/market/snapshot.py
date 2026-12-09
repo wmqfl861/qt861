@@ -64,15 +64,31 @@ class MarketView:
                                        "calc_time", start=lo - timedelta(days=7), end=hi)
             self.metrics = load_series(SeriesKey("binance", "um", "metrics", symbol), market_dir,
                                        "create_time", start=lo, end=hi)
-        if der.get("deribit_dvol_currency"):
-            key = SeriesKey("deribit", "index", "dvol", der["deribit_dvol_currency"], "1m")
-            self.dvol = load_series(key, market_dir, "open_time", start=lo, end=hi)
+        #: Close values indexed by the time they became known. Live sync stores 1-minute
+        #: series; history backfilled over REST is hourly. Both are read, and the hourly
+        #: values fill the time before the first 1-minute value.
+        self.dvol = self._layered(market_dir, ("deribit", "index", "dvol", der["deribit_dvol_currency"]),
+                                  lo, hi) if der.get("deribit_dvol_currency") else self._close_series(empty, "1m")
         self.references = {}
         for ref in instrument.reference_prices:
-            key = SeriesKey(ref["source"], "spot", "klines", ref["symbol"], ref.get("interval", "1m"))
-            self.references[f"{ref['source']}:{ref['symbol']}"] = load_series(
-                key, market_dir, "open_time", start=lo, end=hi)
+            fine = ref.get("interval", "1m")
+            self.references[f"{ref['source']}:{ref['symbol']}"] = self._layered(
+                market_dir, (ref["source"], "spot", "klines", ref["symbol"]), lo, hi, fine=fine)
         self._closes = self._close_series(self.bars, self.interval)
+
+    @classmethod
+    def _layered(cls, market_dir, parts: tuple, lo, hi, *, fine: str = "1m", coarse: str = "1h") -> pd.Series:
+        series = cls._close_series(load_series(SeriesKey(*parts, fine), market_dir, "open_time",
+                                               start=lo, end=hi), fine)
+        if fine == coarse:
+            return series
+        filler = cls._close_series(load_series(SeriesKey(*parts, coarse), market_dir, "open_time",
+                                               start=lo, end=hi), coarse)
+        if len(series):
+            filler = filler[filler.index < series.index[0]]
+        if filler.empty:
+            return series
+        return pd.concat([filler, series]).sort_index() if len(series) else filler
 
     @staticmethod
     def _close_series(bars: pd.DataFrame, interval: str) -> pd.Series:
@@ -186,7 +202,7 @@ class MarketView:
             if len(perp) and t - perp.index[-1] <= FRESH:
                 out["perp_premium_bps"] = _round((float(perp.iloc[-1]) / spot - 1) * 1e4, 2)
         if not self.dvol.empty:
-            dvol = self._close_series(self.dvol, "1m")[:t]
+            dvol = self.dvol[:t]
             if len(dvol) and t - dvol.index[-1] <= FRESH:
                 week = dvol[: t - pd.Timedelta(days=7)]
                 out["dvol"] = _round(dvol.iloc[-1], 2)
@@ -195,10 +211,10 @@ class MarketView:
 
     def _references(self, t: pd.Timestamp, spot: float) -> dict:
         out = {}
-        for name, frame in self.references.items():
-            if frame.empty:
+        for name, series in self.references.items():
+            if series.empty:
                 continue
-            closes = self._close_series(frame, "1m")[:t]
+            closes = series[:t]
             if len(closes) and (t - closes.index[-1]) <= FRESH:
                 out[name] = {"price": _round(closes.iloc[-1], 2),
                              "usdt_basis_bps": _round((spot / float(closes.iloc[-1]) - 1) * 1e4, 2)}

@@ -141,7 +141,10 @@ def cmd_doctor(ctx: Context) -> int:
         ok = False
         print(f"config ERROR: {exc}")
     for key in ("ANTHROPIC_API_KEY", "X_BEARER_TOKEN", "FRED_API_KEY"):
-        print(f"{key:<18} {'set' if os.environ.get(key) else 'missing'}")
+        state = "set" if os.environ.get(key) else "missing"
+        if key == "ANTHROPIC_API_KEY" and state == "missing":
+            state += " (fine if this machine is signed in with `ant auth login`)"
+        print(f"{key:<18} {state}")
     if ctx.args.offline:
         return 0 if ok else 1
     print("\nnetwork (HTTP status, or the error):")
@@ -384,6 +387,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data", help="data directory (default: $QT861_DATA_DIR or ./data)")
     parser.add_argument("--config", help="config directory (default: <repo>/config)")
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("-q", "--quiet", action="store_true",
+                        help="console shows only warnings and errors (the log file keeps everything)")
     groups = parser.add_subparsers(dest="group", required=True)
 
     groups.add_parser("init", help="create the data folders and databases").set_defaults(func=cmd_init)
@@ -463,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     ctx = Context(args)
-    setup_logging(ctx.paths.logs if args.group not in ("doctor",) else None, args.verbose)
+    setup_logging(ctx.paths.logs if args.group not in ("doctor",) else None, args.verbose, quiet=args.quiet)
     return int(args.func(ctx) or 0)
 
 

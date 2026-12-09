@@ -6,7 +6,8 @@ asset_class: crypto
 enabled: true
 
 # Trading sessions used to schedule the AI synthesis. Bitcoin trades around the clock.
-# Other instruments list weekly sessions instead, see docs/architecture.md.
+# Markets that close (gold, FX, indices) will need weekly sessions, which are not
+# implemented yet: see docs/architecture.md, section 8.
 sessions: always
 
 # Research prices come from exchange data with real volume (plan: Binance public data).

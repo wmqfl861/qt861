@@ -89,6 +89,18 @@ schedule:
   calendar_import_every_minutes: 10
   macro_every_hours: 6
 
+backup:
+  # Daily copy of the news, research and signal databases (market data can be downloaded
+  # again). Use a different disk or a synced folder, e.g. "D:/qt861-backup". Empty: off.
+  folder: null
+  at_utc: "01:00"
+  keep: 7
+
+backtest:
+  # Per-side cost when there is no broker calibration yet (bps).
+  default_cost_bps: 5
+  slippage_bps: 1
+
 replay:
   # Clean-window replay (plan, stage 4): models whose training data ends before the
   # replayed period. Opus 4.6 (cutoff 2025-08) retires 2027-02-05 at the earliest.

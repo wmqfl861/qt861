@@ -9,14 +9,16 @@ from pathlib import Path
 _FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 
 
-def setup_logging(log_dir: Path | None, verbose: bool = False, name: str = "qt861") -> None:
+def setup_logging(log_dir: Path | None, verbose: bool = False, name: str = "qt861", *,
+                  quiet: bool = False) -> None:
+    """``quiet`` shows only warnings and errors on the console; the log file keeps everything."""
     root = logging.getLogger()
     if getattr(root, "_qt861_configured", False):
         return
     level = logging.DEBUG if verbose else logging.INFO
     root.setLevel(level)
     console = logging.StreamHandler()
-    console.setLevel(level)
+    console.setLevel(logging.WARNING if quiet else level)
     console.setFormatter(logging.Formatter(_FORMAT, "%H:%M:%S"))
     root.addHandler(console)
     if log_dir is not None:

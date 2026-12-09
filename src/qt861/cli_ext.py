@@ -11,7 +11,7 @@ import importlib
 from . import cli
 
 #: Modules that define a command group, in the order they appear in ``--help``.
-GROUP_MODULES: tuple[str, ...] = ("qt861.market.cli", "qt861.ai.cli")
+GROUP_MODULES: tuple[str, ...] = ("qt861.market.cli", "qt861.ai.cli", "qt861.backtest.cli", "qt861.ops.cli")
 
 
 def _register_all() -> None:

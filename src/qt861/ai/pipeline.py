@@ -25,7 +25,7 @@ from pathlib import Path
 
 from ..clock import from_iso, to_iso, utc_now
 from ..config import Paths, Settings
-from ..store.news_db import NewsStore
+from ..store.news_db import ItemVersion, NewsStore
 from ..store.research_db import ResearchStore
 from ..store.signals import HorizonSignal, SignalRun, SignalStore
 from .aggregate import VERSION as BOTTOM_UP_VERSION
@@ -110,6 +110,8 @@ class CycleResult:
     error: str | None = None
     #: The decision was already frozen by an earlier run; nothing was written.
     skipped: bool = False
+    #: Steps that failed without stopping the decision (for example the thread update).
+    warnings: list[str] = field(default_factory=list)
 
     def describe(self) -> str:
         if not self.ok:
@@ -117,8 +119,9 @@ class CycleResult:
         if self.skipped:
             return f"{self.instrument} {self.kind} {to_iso(self.as_of)}: already done, nothing written"
         bias = " ".join(f"{h}={self.signals.get(f'bias_{h}', 0):+.2f}" for h in HORIZONS) if self.signals else "-"
-        return (f"{self.instrument} {self.kind} {to_iso(self.as_of)}: {self.events} events, "
+        text = (f"{self.instrument} {self.kind} {to_iso(self.as_of)}: {self.events} events, "
                 f"threads changed {len(self.threads_changed)}, bias {bias}, cost {self.cost_usd:.3f} USD")
+        return text + "".join(f"\n  warning: {w}" for w in self.warnings)
 
 
 class Pipeline:
@@ -137,6 +140,7 @@ class Pipeline:
         models: ModelPlan,
         seed_threads: bool = True,
         exclude_sources: Sequence[str] = (),
+        item_filter: Callable[[ItemVersion, datetime], bool] | None = None,
         backfill_delay: timedelta | None = None,
         briefings_dir: Path | None = None,
         now: Callable[[], datetime] = utc_now,
@@ -153,6 +157,8 @@ class Pipeline:
         self.models = models
         self.seed_threads = seed_threads
         self.exclude = set(exclude_sources)
+        #: Replays: drop items a decision at that time must not see (e.g. X accounts added later).
+        self.item_filter = item_filter
         self.backfill_delay = backfill_delay or timedelta(
             minutes=float(settings.get("ai.backfill_delay_minutes", 15)))
         self.briefings_dir = briefings_dir or paths.briefings
@@ -209,7 +215,8 @@ class Pipeline:
     def _extraction_rows(self, instrument, start: datetime, as_of: datetime) -> list[dict]:
         """Relevant extractions for items that became visible in ``(start, as_of]``."""
         items = self.news.items_as_of(as_of, since=start, backfill_delay=self.backfill_delay)
-        items = [i for i in items if i.source_id not in self.exclude]
+        items = [i for i in items if i.source_id not in self.exclude
+                 and (self.item_filter is None or self.item_filter(i, as_of))]
         rows = self.research.extractions_for([i.item_version_id for i in items], self.models.extract_model,
                                              self.extractor_prompt_version())
         out = []
@@ -275,6 +282,8 @@ class Pipeline:
             except Exception as exc:  # one instrument failing must not stop the others
                 logger.exception("%s %s cycle failed", instrument.code, kind)
                 results.append(CycleResult(instrument.code, kind, as_of, ok=False, error=f"{type(exc).__name__}: {exc}"))
+        if self.mode == "live":
+            self.export()
         return results
 
     def _cycle_one(self, instrument, kind: str, as_of: datetime) -> CycleResult:
@@ -287,68 +296,75 @@ class Pipeline:
                 .seed(as_of - timedelta(seconds=1), instrument.thread_seeds)
         self.update_events(instrument, as_of)
         window_start = self._window_start(instrument, kind, as_of)
-        events = self.clusterer.events_as_of(instrument.code, window_start, as_of)
         lookback = self.clusterer.events_as_of(instrument.code, as_of - timedelta(days=60), as_of)
-        result.events = len(events)
         market = self.market_snapshot(instrument, as_of)
+        attention = attention_z(lookback, as_of)
+        max_seen = max((from_iso(m.at) for e in lookback for m in e.current()), default=None)
+
+        # 1. The code signal first: it needs no model, so a model outage never stops it.
+        code_signal = bottom_up(lookback, as_of, half_lives=self.half_lives, source_weights=self.source_weights,
+                                scale=float(self.settings.get("ai.bottom_up_scale", 1.5)))
+        result.bottom_up = code_signal
+        if kind == "rolling" and not self.signals.has_run(instrument.code, "bottom_up", as_of, self.mode):
+            result.signal_run_ids.append(self._write_bottom_up(instrument, as_of, code_signal, attention, max_seen))
+
         budget = self.budget_left()
         use_model = self.llm is not None and (budget is None or budget > 0)
         if self.llm is not None and not use_model:
-            logger.warning("daily AI budget used up: only the code signals run at %s", to_iso(as_of))
+            result.warnings.append("daily AI budget used up: only the code signal was written")
+            logger.warning("daily AI budget used up: only the code signal runs at %s", to_iso(as_of))
+        if not use_model:
+            result.events = len(self.clusterer.events_as_of(instrument.code, window_start, as_of))
+            return result
 
-        if use_model:
-            keeper = ThreadKeeper(self.research, self.llm, self.run_label, model=self.models.threads_model,
-                                  effort=self.models.threads_effort, now=self._now)
-            line = _market_line(market)
-            pending = self.clusterer.events_as_of(instrument.code, as_of - THREAD_LOOKBACK, as_of)
-            outcome = keeper.update(as_of, instrument.code, pending, line, self.source_weights)
+        # 2. Threads. If this step fails the stored threads stay as they were and the
+        #    synthesis still runs; the events stay unassigned and are retried next time.
+        keeper = ThreadKeeper(self.research, self.llm, self.run_label, model=self.models.threads_model,
+                              effort=self.models.threads_effort, now=self._now)
+        pending = self.clusterer.events_as_of(instrument.code, as_of - THREAD_LOOKBACK, as_of)
+        try:
+            outcome = keeper.update(as_of, instrument.code, pending, _market_line(market), self.source_weights)
             result.cost_usd += outcome.cost_usd
             result.threads_changed = outcome.changed + outcome.opened
-            # The thread assignments are now stored: reload the events with them.
-            events = self.clusterer.events_as_of(instrument.code, window_start, as_of)
+        except LLMError as exc:
+            result.warnings.append(f"thread update failed: {exc}")
+            logger.warning("thread update failed at %s: %s", to_iso(as_of), exc)
+        events = self.clusterer.events_as_of(instrument.code, window_start, as_of)
+        result.events = len(events)
 
-        attention = attention_z(lookback, as_of)
-        max_seen = max((from_iso(m.at) for e in lookback for m in e.current()), default=None)
-        code_signal = bottom_up(lookback, as_of, half_lives=self.half_lives, source_weights=self.source_weights,
-                                scale=float(self.settings.get("ai.bottom_up_scale", 1.5)))
-        if kind == "rolling":
-            result.bottom_up = code_signal
-            if not self.signals.has_run(instrument.code, "bottom_up", as_of, self.mode):
-                result.signal_run_ids.append(self._write_bottom_up(instrument, as_of, code_signal, attention,
-                                                                   max_seen))
+        # 3. Synthesis: state update and the frozen top-down signal.
+        context = self._context(instrument, kind, as_of, window_start, events, market, attention)
+        model = self.models.rolling_model if kind == "rolling" else self.models.daily_model
+        effort = self.models.rolling_effort if kind == "rolling" else self.models.daily_effort
+        synth = Synthesizer(self.research, self.llm, self.run_label, model=model, effort=effort,
+                            samples=self.models.samples, now=self._now)
+        outcome = synth.run(context)
+        result.cost_usd += outcome.cost_usd
+        result.signals = outcome.signals
+        result.signal_run_ids.append(self._write_top_down(instrument, kind, as_of, outcome, attention, max_seen))
+        if kind != "daily":
+            return result
 
-        if use_model:
-            context = self._context(instrument, kind, as_of, window_start, events, market, attention)
-            model = self.models.rolling_model if kind == "rolling" else self.models.daily_model
-            effort = self.models.rolling_effort if kind == "rolling" else self.models.daily_effort
-            synth = Synthesizer(self.research, self.llm, self.run_label, model=model, effort=effort,
-                                samples=self.models.samples, now=self._now)
-            outcome = synth.run(context)
-            result.cost_usd += outcome.cost_usd
-            result.signals = outcome.signals
-            result.signal_run_ids.append(self._write_top_down(instrument, kind, as_of, outcome, attention, max_seen))
-            if kind == "daily":
-                rebuild = None
-                weekday = int(self.settings.get("ai.rebuild_weekday", 6))
-                if as_of.weekday() == weekday:
-                    try:
-                        rebuild = synth.rebuild(context, outcome.state.state)
-                        result.cost_usd += rebuild.get("cost_usd", 0.0)
-                    except LLMError as exc:
-                        logger.warning("weekly rebuild failed: %s", exc)
-                if self.mode == "live":
-                    from .briefing import write_briefing
-
-                    result.briefing = write_briefing(
-                        self.briefings_dir, instrument=instrument, as_of=as_of, outcome=outcome,
-                        context=context, research=self.research, run_label=self.run_label,
-                        bottom_up=code_signal, rebuild=rebuild, news=self.news, events=events,
-                        source_weights=self.source_weights, now=self._now,
-                        timezone=self.settings.get("briefing.timezone"),
-                        copy_to=self.settings.get("briefing.copy_to") or (),
-                    )
+        # 4. Daily extras: the weekly drift check and (live) the Chinese briefing.
+        rebuild = None
+        if as_of.weekday() == int(self.settings.get("ai.rebuild_weekday", 6)):
+            try:
+                rebuild = synth.rebuild(context, outcome.state.state)
+                result.cost_usd += rebuild.get("cost_usd", 0.0)
+            except LLMError as exc:
+                result.warnings.append(f"weekly rebuild failed: {exc}")
+                logger.warning("weekly rebuild failed: %s", exc)
         if self.mode == "live":
-            self.export()
+            from .briefing import write_briefing
+
+            result.briefing = write_briefing(
+                self.briefings_dir, instrument=instrument, as_of=as_of, outcome=outcome,
+                context=context, research=self.research, run_label=self.run_label,
+                bottom_up=code_signal, rebuild=rebuild, news=self.news, events=events,
+                source_weights=self.source_weights, now=self._now,
+                timezone=self.settings.get("briefing.timezone"),
+                copy_to=self.settings.get("briefing.copy_to") or (),
+            )
         return result
 
     def _context(self, instrument, kind: str, as_of: datetime, window_start: datetime, events: list[Event],
