@@ -47,6 +47,9 @@ class ModelInfo:
     structured_output: bool = True
     #: The effort the model uses when none is sent; it is not sent then.
     default_effort: str | None = None
+    #: Largest ``max_tokens`` the model takes, where a long answer may use more than the
+    #: usual 32,000 (see :func:`qt861.ai.llm.answer_tokens`).
+    max_output_tokens: int | None = None
 
     def cost(self, input_tokens: int, output_tokens: int, cache_read: int = 0, cache_write: int = 0,
              *, batch: bool = False) -> float:
@@ -79,12 +82,13 @@ MODELS: dict[str, ModelInfo] = {
         ModelInfo("claude-haiku-4-5", 1.0, 5.0, 0.10, date(2025, 7, 31), False, "manual", False),
         # Zhipu GLM-5.4 (open.bigmodel.cn, Anthropic-compatible endpoint; checked 2026-12-10):
         # 8 / 28 / 2 CNY per million input / output / cached tokens, no length tiers, no
-        # charge for cache writes. It always thinks (disabling thinking is an error) and
-        # its default effort is max. Its training cutoff is not published: the release
-        # date stands in, so every replay before it counts as contaminated.
+        # charge for cache writes. It always thinks (disabling thinking is an error), its
+        # default effort is max and it writes up to 128K tokens. Its training cutoff is not
+        # published: the release date stands in, so every replay before it counts as
+        # contaminated.
         ModelInfo("glm-5.4", 8 / CNY_PER_USD, 28 / CNY_PER_USD, 2 / CNY_PER_USD, date(2026, 11, 23), True,
                   "always", False, cache_write_multiplier=1.0, batch_discount=1.0, provider="zhipu",
-                  structured_output=False, default_effort="max"),
+                  structured_output=False, default_effort="max", max_output_tokens=128_000),
     )
 }
 

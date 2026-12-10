@@ -357,7 +357,7 @@ def test_threads_seed_assign_open_and_cool(tmp_path, instruments):
 # ------------------------------------------------------------- full cycles
 
 
-def _pipeline(tmp_path, news, instruments, clock, transport, **overrides):
+def _pipeline(tmp_path, news, instruments, clock, transport, endpoint=None, **overrides):
     raw = load_settings(REPO_ROOT / "config").raw
     raw = json.loads(json.dumps(raw))
     for dotted, value in overrides.items():
@@ -370,10 +370,11 @@ def _pipeline(tmp_path, news, instruments, clock, transport, **overrides):
     paths = Paths(tmp_path / "data")
     research = ResearchStore(paths.research_db)
     signals = SignalStore(paths.signals_db)
-    llm = LLMClient(research, run_label="live", transport=transport, allow_fallbacks=True, now=clock) \
-        if transport is not None else None
+    llm = LLMClient(research, run_label="live", transport=transport, allow_fallbacks=True, now=clock,
+                    endpoint=endpoint) if transport is not None else None
     return Pipeline(paths=paths, settings=settings, instruments=list(instruments.values()), news=news,
-                    research=research, signals=signals, llm=llm, models=ModelPlan.live(settings), now=clock)
+                    research=research, signals=signals, llm=llm, models=ModelPlan.live(settings, endpoint),
+                    now=clock)
 
 
 def test_live_cycles_end_to_end(tmp_path, news, instruments):
@@ -1042,3 +1043,94 @@ def test_doctor_and_batch_commands_follow_the_endpoint(tmp_path, monkeypatch, ca
     assert use_batches(False) is False and "no batch API" in capsys.readouterr().out
     monkeypatch.delenv("QT861_AI_BASE_URL")
     assert use_batches(False) is True
+
+
+# ------------------------------------------- GLM-5.4 live run, 2026-12-10
+
+def test_glm_json_slips_are_repaired():
+    # Live run: 13 of 169 GLM-5.4 extraction answers were not valid JSON, in two ways.
+    from qt861.ai.llm import json_instruction, parse_answer
+
+    quoted = '{"relevant":false,"summary":"拉加德称数字欧元"远好于"稳定币，同时……"}'
+    assert parse_answer(quoted)["summary"] == '拉加德称数字欧元"远好于"稳定币，同时……'
+    for unclosed in ('{"relevant":false,"summary":"影响中性。', '{"relevant":false,"summary":"影响中性。}',
+                     '{"relevant":false,"summary":"影响中性。 \n'):
+        assert parse_answer(unclosed) == {"relevant": False, "summary": "影响中性。"}
+    english = '{"a":[1,{"b":"x"y"}],"c":"he said "yes", then left","d":"z"}'
+    assert parse_answer(english) == {"a": [1, {"b": 'x"y'}], "c": 'he said "yes", then left', "d": "z"}
+    assert parse_answer('{"a":"line one\nline two"} and some words') == {"a": "line one\nline two"}
+    for hopeless in ("I cannot answer in JSON.", '{"x": tru', '{"x": 1, "y": }'):
+        with pytest.raises(json.JSONDecodeError):
+            parse_answer(hopeless)
+    assert "“ ”" in json_instruction(SCHEMA)
+
+
+def test_glm_cycle_with_slips_and_a_cut_off_thread_update(tmp_path, news, instruments):
+    # Live run: GLM-5.4 at effort max spent about 29,000 of the thread step's 32,000 tokens
+    # thinking and was cut off; the cycle line then left that paid call out of its cost.
+    clock = Clock(ts("2026-12-05 20:02"))
+    behaviour = ModelBehaviour()
+    cut = []
+
+    def glm(params):
+        purpose, text = purpose_of(params), user_text(params)
+        if purpose == "threads" and not cut:
+            cut.append(params["max_tokens"])
+            return message('{"assignments":[{"event_id":"e1","thread_key":"etf', stop="max_tokens",
+                           model="glm-5.4", inp=13000, out=params["max_tokens"])
+        reply = behaviour(params)
+        if purpose == "extract" and "Federal Reserve" in text:  # a plain quote inside Chinese text
+            reply.content[0].text = reply.content[0].text.replace("美联储维持", '美联储"维持"')
+        if purpose == "extract" and "Exchange hack" in text:  # no closing quote and brace
+            reply.content[0].text = reply.content[0].text[:-2]
+        return reply
+
+    transport = FakeTransport(glm)
+    pipeline = _pipeline(tmp_path, news, instruments, clock, transport, endpoint=_zhipu())
+    [result] = pipeline.cycle("rolling", ts("2026-12-05 20:00"))
+    assert result.ok, result.error
+    assert any("thread update failed" in w and "max_tokens=64000" in w for w in result.warnings)
+    sent = {purpose_of(p): p for p, _ in transport.sent}
+    assert sent["extract"]["max_tokens"] == 32000 and sent["synth"]["max_tokens"] == 64000 and cut == [64000]
+    assert all("output_config" not in p and "thinking" not in p for p, _ in transport.sent)
+    # Both slipped answers were read.
+    rows = pipeline.research.extractions_for(list(range(1, 10)), "glm-5.4", pipeline.extractor_prompt_version())
+    summaries = {row["summary"] for row in rows.values()}
+    assert '美联储"维持"利率不变' in summaries and "某交易所热钱包被盗" in summaries
+    # The decision's cost counts every billed call of it, the cut-off one too.
+    spend = pipeline.research.spend(run_label="live")
+    decision = sum(v["cost"] for k, v in spend.items() if not k.startswith("extract:"))
+    assert result.cost_usd == pytest.approx(decision) and decision > 64000 * 28 / 6.7073 / 1e6
+
+
+def test_answer_budget_follows_the_model_and_effort():
+    from qt861.ai.llm import answer_tokens
+
+    assert answer_tokens("glm-5.4", "max") == 64000 and answer_tokens("glm-5.4", None) == 64000
+    assert answer_tokens("glm-5.4", "high") == 32000
+    assert answer_tokens("claude-opus-5-5", "max") == 32000  # unchanged for Claude
+
+
+def test_test_decisions_share_the_live_daily_cap(tmp_path, news, instruments):
+    # Live run: `run --once` test decisions extract the live backlog, but no cap applied
+    # to them and their spend was not counted against the live cap.
+    clock = Clock(ts("2026-12-05 20:02"))
+    research = ResearchStore(tmp_path / "r.db")
+    live = LLMClient(research, run_label="live", now=clock,
+                     transport=FakeTransport(lambda p: message({"x": 1}, inp=1_000_000, out=0)))
+    live.call(_request("claude-opus-5-5"))  # 4 USD
+    check = LLMClient(research, run_label="check", now=clock,
+                      transport=FakeTransport(lambda p: message({"x": 1}, inp=500_000, out=0)))
+    check.call(_request("claude-opus-5-5"))  # 2 USD
+    settings = Settings({"ai": {"daily_budget_usd": 12, "extract_budget_share": 0.3}})
+    paths = Paths(tmp_path / "data")
+
+    def pipeline(label, mode):
+        return Pipeline(paths=paths, settings=settings, instruments=list(instruments.values()), news=news,
+                        research=research, signals=SignalStore(tmp_path / f"{label}.db"), llm=None,
+                        run_label=label, mode=mode, models=ModelPlan.live(settings), now=clock)
+
+    assert pipeline("check", "replay").budget_left() == pytest.approx(6.0)
+    assert pipeline("live", "live").budget_left() == pytest.approx(6.0)
+    assert pipeline("check", "replay").extract_budget_left() == pytest.approx(3.6)
+    assert pipeline("replay1", "replay").budget_left() is None  # replays have their own --budget

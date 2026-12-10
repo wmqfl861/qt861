@@ -15,9 +15,11 @@ Request rules (Claude API, December 2026):
 
 Models of other providers (:mod:`qt861.ai.endpoint`, for example Zhipu GLM-5.4) get the
 same request with three differences: no ``output_config.format`` where the model's
-endpoint does not document it (the schema goes into the system prompt instead, and an
-answer that lacks a required field of content is refused); no effort when it is the
-model's default; no thinking parameter for a model that always thinks.
+endpoint does not take it (the schema goes into the system prompt instead; the two JSON
+slips GLM-5.4 makes are mended, see :func:`repair_json`, and an answer that lacks a
+required field of content is refused); no effort when it is the model's default; no
+thinking parameter for a model that always thinks. Such a model gets more room for its
+long answers at effort xhigh or max (:func:`answer_tokens`).
 
 Every call, failed or not, is written to ``llm_calls`` in the research database.
 """
@@ -28,6 +30,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -43,6 +46,11 @@ logger = logging.getLogger(__name__)
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 #: Above this ``max_tokens`` the SDK requires streaming.
 STREAM_ABOVE = 16_000
+#: ``max_tokens`` of the long answers (synthesis, threads, rebuild).
+ANSWER_TOKENS = 32_000
+#: ... and of a model that always thinks, at effort xhigh or max, where its output limit
+#: allows: GLM-5.4 at max spent about 29,000 tokens thinking before a thread update.
+DEEP_ANSWER_TOKENS = 64_000
 
 
 class LLMError(RuntimeError):
@@ -133,10 +141,21 @@ class LLMRequest:
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
 
 
+def answer_tokens(model: str, effort: str | None) -> int:
+    """``max_tokens`` of a long answer: thinking counts against it, so a model that always
+    thinks gets more room at effort xhigh or max, as far as its output limit allows."""
+    info = model_info(model)
+    if info.thinking == "always" and info.max_output_tokens and (effort or info.default_effort) in ("xhigh", "max"):
+        return max(ANSWER_TOKENS, min(DEEP_ANSWER_TOKENS, info.max_output_tokens))
+    return ANSWER_TOKENS
+
+
 def json_instruction(schema: dict) -> str:
     """The answer format, for a model whose endpoint does not take the schema itself."""
     return ("Answer with a single JSON object and nothing else: no text before or after it and no code "
-            "fence. It must follow this JSON schema, with every required field present:\n"
+            "fence. Inside text values write quotation marks as “ ” or 「 」, never as the plain \" "
+            "character, and close every string and the object. The object must follow this JSON schema, "
+            "with every required field present:\n"
             + json.dumps(schema, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -144,20 +163,96 @@ _FENCE = re.compile(r"^```[a-zA-Z]*\s*(.*?)\s*```$", re.DOTALL)
 
 
 def parse_answer(text: str) -> Any:
-    """The JSON answer, also when a model wrapped it in a code fence or a sentence."""
+    """The JSON answer, also when a model wrapped it in a code fence or a sentence, or made
+    one of the slips :func:`repair_json` mends. Raises :class:`json.JSONDecodeError`."""
     try:
-        return json.loads(text)
+        return json.loads(text, strict=False)
     except json.JSONDecodeError as first:
         stripped = text.strip()
         fenced = _FENCE.match(stripped)
         if fenced:
             candidate = fenced.group(1)
         else:
-            start, end = stripped.find("{"), stripped.rfind("}")
-            if start < 0 or end <= start:
+            start = stripped.find("{")
+            if start < 0:
                 raise first from None
-            candidate = stripped[start:end + 1]
-        return json.loads(candidate)
+            candidate = stripped[start:]
+        try:
+            return json.loads(candidate, strict=False)
+        except json.JSONDecodeError:
+            pass
+        try:
+            data = json.loads(repair_json(candidate), strict=False)
+        except json.JSONDecodeError:
+            raise first from None
+        logger.info("an answer that was not valid JSON was repaired (%s)", first.msg)
+        return data
+
+
+def repair_json(text: str) -> str:
+    """Mend the two slips GLM-5.4 makes in about one answer in ten (live run 2026-12-10):
+    a plain ``"`` used as a quotation mark inside a text value (``称"远好于"稳定币``), and an
+    answer that stops before the closing quote of its last string (``影响中性。`` or
+    ``影响中性。}``). Inside a string, a ``"`` counts as its end only where JSON can go on
+    after it; any other is escaped. A string still open at the end is closed (a ``}`` or
+    ``]`` the model put right after its text is taken as the closing bracket it meant), and
+    so is every object and list still open. Text after the outermost value is dropped."""
+    out: list[str] = []
+    closers: list[str] = []
+    in_string = escaped = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                if _ends_string(text, i + 1, closers[-1] if closers else ""):
+                    in_string = False
+                else:
+                    out.append("\\")
+            out.append(ch)
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch in "{[":
+                closers.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                if not closers or ch != closers[-1]:
+                    break
+                closers.pop()
+                if not closers:
+                    out.append(ch)
+                    break
+            out.append(ch)
+        i += 1
+    if in_string:
+        if escaped:
+            out.pop()
+        while out and out[-1].isspace():
+            out.pop()
+        if closers and out and out[-1] == closers[-1]:
+            out.pop()
+        out.append('"')
+    return "".join(out) + "".join(reversed(closers))
+
+
+def _ends_string(text: str, at: int, closer: str) -> bool:
+    """Whether a ``"`` just before ``at`` can end a string: what follows must be the end,
+    a bracket, a colon, or a comma that leads to the next key (in an object) or value."""
+    rest = text[at:].lstrip()
+    if not rest or rest[0] in "}]:":
+        return True
+    if rest[0] != ",":
+        return False
+    after = rest[1:].lstrip()
+    if not after:
+        return True
+    if closer == "}":
+        return after[0] == '"'
+    return after[0] in '"{[-0123456789tfn'
 
 
 def complete_answer(data: Any, schema: dict) -> list[str]:
@@ -323,6 +418,11 @@ class LLMClient:
         self._now = now
         self.budget_usd = budget_usd
         self.spent_usd = 0.0
+        self._spend_lock = threading.Lock()  # synthesis samples run in parallel
+
+    def _add_spend(self, cost: float) -> None:
+        with self._spend_lock:
+            self.spent_usd += cost
 
     def _to_result(self, request: LLMRequest, message, started: float, *, batch: bool,
                    fallbacks: bool = False) -> LLMResult:
@@ -357,7 +457,7 @@ class LLMClient:
         )
 
     def _finish(self, request: LLMRequest, result: LLMResult, *, batch: bool) -> LLMResult:
-        self.spent_usd += result.cost_usd
+        self._add_spend(result.cost_usd)
         if result.stop_reason == "refusal":
             self._log(request, result, ok=False, error="refusal", batch=batch)
             raise LLMRefusal(f"{request.purpose}: the model declined (served by {result.served_model})")
@@ -426,7 +526,7 @@ class LLMClient:
                                 stop_reason=getattr(message, "stop_reason", None), cost_usd=cost,
                                 latency_ms=int((time.monotonic() - started) * 1000),
                                 request_id=getattr(message, "id", None), fallback_used=fallback_used, **tokens)
-            self.spent_usd += cost
+            self._add_spend(cost)
         except Exception:  # no usage either: the row still records the call
             pass
         self._log(request, partial, ok=False, error=f"unreadable response: {type(exc).__name__}: {exc}"[:2000],

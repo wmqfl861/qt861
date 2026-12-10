@@ -44,8 +44,17 @@ class FakeTransport:
         return [purpose_of(p) for p, _ in self.sent]
 
 
+def schema_of(params) -> dict:
+    """The answer schema: in ``output_config.format``, or (a model without structured
+    output, such as GLM-5.4) at the end of the system prompt."""
+    fmt = (params.get("output_config") or {}).get("format")
+    if fmt:
+        return fmt["schema"]
+    return json.loads(params["system"][0]["text"].split("with every required field present:\n", 1)[1])
+
+
 def purpose_of(params) -> str:
-    props = params["output_config"]["format"]["schema"]["properties"]
+    props = schema_of(params)["properties"]
     for key, name in (("relevant", "extract"), ("assignments", "threads"), ("section_updates", "synth"),
                       ("divergences", "rebuild"), ("x", "test")):
         if key in props:
