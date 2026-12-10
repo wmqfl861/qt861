@@ -1,0 +1,15 @@
+# data and local state never go into git
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+
+# python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/

@@ -1,0 +1,127 @@
+# Settings for market data, the AI pipeline and the schedule. Secrets are NOT here:
+# they come from environment variables (see .env.example).
+
+market:
+  # Binance public data. On the collection machine use the official address. The cloud
+  # research environment can only reach the same bucket through the S3 address:
+  #   https://s3-ap-northeast-1.amazonaws.com/data.binance.vision
+  binance_archive_url: https://data.binance.vision
+  # Listing the archive uses the bucket's S3 address (the download site's index does too).
+  binance_archive_list_url: https://s3-ap-northeast-1.amazonaws.com/data.binance.vision
+  binance_spot_api: https://api.binance.com
+  binance_um_api: https://fapi.binance.com
+  coinbase_api: https://api.exchange.coinbase.com
+  kraken_api: https://api.kraken.com
+  deribit_api: https://www.deribit.com
+  # Archive datasets downloaded by `market download` (earliest months verified 2026-12-09).
+  archive_datasets:
+    - {market: spot, dataset: klines, symbol: BTCUSDT, interval: 1m, start: "2017-08"}
+    - {market: um, dataset: klines, symbol: BTCUSDT, interval: 1m, start: "2020-01"}
+    - {market: um, dataset: fundingRate, symbol: BTCUSDT, start: "2020-01"}
+    - {market: um, dataset: metrics, symbol: BTCUSDT, start: "2020-09"}
+  # Live sync: how far back REST requests reach on the first run.
+  live_bootstrap_days: 3
+
+broker:
+  # Folder name for the broker's data under market/broker/.
+  name: mt5
+  # Broker server clock: ny_close (New York time + 7 h, i.e. UTC+2 winter / UTC+3 summer,
+  # the most common MT5 setup), a fixed offset such as "+02:00", or a zone name such as
+  # Europe/Athens. Imports stop when the agent's measured offsets disagree.
+  server_tz: ny_close
+
+ai:
+  # Model per role. Live runs use the current models. Replays name their own models.
+  extract_model: claude-haiku-5-5
+  extract_effort: low
+  rolling_model: claude-opus-5-5
+  rolling_effort: high
+  daily_model: claude-fable-5-2
+  daily_effort: high
+  # Narrative threads: assigns new events to threads and rewrites the threads they touch.
+  threads_model: claude-opus-5-5
+  threads_effort: medium
+  # Haiku 5.5 thinks by default; extraction is a simple reading task, so it is switched off.
+  extract_thinking_off: true
+  # Signal fields are sampled this many times and the median is kept (plan: 3).
+  signal_samples: 3
+  # Live spending cap per UTC day (USD). Once reached, cycles still write the code
+  # (bottom-up) signal but skip the model steps until the next day. Plan budget: about
+  # 350 USD a month in total, of which the AI share is about 200.
+  daily_budget_usd: 12
+  # Share of that cap the 10-minute extraction may use, so that a burst of news never
+  # leaves the decisions without their model steps.
+  extract_budget_share: 0.3
+  # The weekly drift check (rebuild of the state from the threads) runs with the daily
+  # synthesis on this weekday (0 = Monday ... 6 = Sunday).
+  rebuild_weekday: 6
+  # Server-side fallback to another model when a request is declined. On in live runs;
+  # always off in replays, where a newer model would leak hindsight into a clean window.
+  live_fallbacks: true
+  # Backfilled items without a real first-seen time count as visible this long after
+  # their publication time.
+  backfill_delay_minutes: 15
+  # Bottom-up aggregate: half-life (hours) of an item's influence per impact horizon.
+  decay_half_life_hours: {intraday: 6, days: 48, weeks: 240, months: 720}
+  # Source weights for the bottom-up aggregate (by source category).
+  source_weights: {official: 1.0, media: 0.7, index: 0.4, social: 0.6, person: 0.8, flash: 0.6}
+  # Highest credibility the extraction may give an item, by source category: a web page
+  # or a post cannot pass itself off as an official source.
+  credibility_caps: {official: 1.0, media: 0.9, person: 0.8, social: 0.8, flash: 0.7, index: 0.6}
+  # Bottom-up score = tanh(net / scale): a net of 1.5 strong, credible, fresh items gives 0.76.
+  bottom_up_scale: 1.5
+
+signals:
+  # Hours a signal stays valid after its decision time (the instrument file can override):
+  # rolling and bottom-up runs every 4 hours, so 8 hours tolerates one missed run.
+  valid_hours: 8
+  valid_hours_daily: 26
+  # Extra places to write the signal table CSV, for example the MT5 terminal's
+  # MQL5/Files folder:  ["C:/Users/<you>/AppData/Roaming/MetaQuotes/Terminal/<id>/MQL5/Files/qt861"]
+  export_paths: []
+
+briefing:
+  # Time zone shown next to UTC in the daily briefing, e.g. Asia/Shanghai or Pacific/Auckland.
+  timezone: null
+  # Extra folders that receive a copy of each briefing (for example a synced folder).
+  copy_to: []
+
+schedule:
+  rolling_every_hours: 4
+  daily_at_utc: "00:10"
+  extract_every_minutes: 10
+  market_sync_every_minutes: 1
+  derivatives_sync_every_minutes: 5
+  calendar_import_every_minutes: 10
+  macro_every_hours: 6
+  # Look the X watch list up (about 0.010 USD per account): a renamed account matches no
+  # "from:" query and would drop out without an error.
+  x_accounts_every_days: 7
+
+backup:
+  # Daily copy of the news, research and signal databases (market data can be downloaded
+  # again). Use a different disk or a synced folder, e.g. "D:/qt861-backup". Empty: off.
+  folder: null
+  at_utc: "01:00"
+  keep: 7
+
+backtest:
+  # Per-side cost when there is no broker calibration yet (bps).
+  default_cost_bps: 5
+  slippage_bps: 1
+  # Start of the held-out period, fixed in advance: decisions from this day on are never
+  # used to tune prompts, weights or rules, and the stage-4 gate looks at them only.
+  # Without it there is no gate verdict. Move it only together with a written note of
+  # why, because every look at the held-out results spends some of its value.
+  holdout_start: "2026-08-01"
+
+replay:
+  # Clean-window replay (plan, stage 4): models whose training data ends before the
+  # replayed period. Opus 4.6 (cutoff 2025-08) retires 2027-02-05 at the earliest.
+  clean_window:
+    extract_model: claude-haiku-4-5
+    synth_model: claude-opus-4-6
+    synth_effort: high
+    threads_effort: medium
+    start: "2025-09-01"
+  backfill_delay_minutes: 15

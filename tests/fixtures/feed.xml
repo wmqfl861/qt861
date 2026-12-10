@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+<channel>
+  <title>Example crypto news</title>
+  <language>en-us</language>
+  <item>
+    <title>Bitcoin ETF inflows hit &amp; record</title>
+    <link>https://example.com/a?utm_source=rss&amp;id=1</link>
+    <guid>https://example.com/a</guid>
+    <pubDate>Wed, 09 Dec 2026 09:30:00 GMT</pubDate>
+    <description><![CDATA[<p>Spot <b>bitcoin</b> ETFs took in $1.2bn.</p>]]></description>
+    <category>ETF</category>
+  </item>
+  <item>
+    <title>Fed holds rates</title>
+    <link>https://example.com/b</link>
+    <guid>https://example.com/b</guid>
+    <pubDate>Wed, 09 Dec 2026 08:00:00 GMT</pubDate>
+    <description>The FOMC kept the target range unchanged.</description>
+  </item>
+</channel>
+</rss>

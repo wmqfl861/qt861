@@ -1,0 +1,65 @@
+# X accounts followed for Bitcoin. Starting list from the research plan (38 accounts).
+#
+# Usernames were listed from memory and are NOT individually verified. The first
+# `python -m qt861 x lookup` on the collection machine resolves them to user ids and
+# reports any that do not exist.
+#
+# `added` is the date an account joined this list. Replays can drop accounts that were
+# added after the replayed date, so that hindsight about who matters does not leak in.
+#
+# `core: true` marks the 20 accounts for the 2-year history backfill (plan decision:
+# 20 core accounts x 2 years). Very high-volume flash accounts (DeItaone, tier10k,
+# WatcherGuru, WuBlockchain, KobeissiLetter, whale_alert, elonmusk) are left out of
+# the core set on purpose: they post tens to hundreds of times a day, which would
+# multiply the backfill bill. Edit freely.
+
+added: "2026-12-09"
+
+accounts:
+  # Corporate and institutional holders
+  - {username: saylor, name: Michael Saylor, role: corporate_treasury, core: true}
+  - {username: Strategy, name: Strategy, role: corporate_treasury, core: true}
+  - {username: novogratz, name: Mike Novogratz, role: corporate_treasury, core: true}
+  - {username: CathieDWood, name: Cathie Wood, role: corporate_treasury}
+  # Exchanges and stablecoins
+  - {username: cz_binance, name: Changpeng Zhao, role: exchange_stablecoin, core: true}
+  - {username: brian_armstrong, name: Brian Armstrong, role: exchange_stablecoin, core: true}
+  - {username: paoloardoino, name: Paolo Ardoino, role: exchange_stablecoin, core: true}
+  # Macro and trading views
+  - {username: CryptoHayes, name: Arthur Hayes, role: macro_trading, core: true}
+  - {username: LynAldenContact, name: Lyn Alden, role: macro_trading, core: true}
+  - {username: RaoulGMI, name: Raoul Pal, role: macro_trading, core: true}
+  - {username: fundstrat, name: Tom Lee, role: macro_trading}
+  - {username: PeterLBrandt, name: Peter Brandt, role: macro_trading}
+  # ETFs and fund flows
+  - {username: EricBalchunas, name: Eric Balchunas, role: etf_flows, core: true}
+  - {username: JSeyff, name: James Seyffart, role: etf_flows, core: true}
+  - {username: FarsideUK, name: Farside Investors, role: etf_flows, core: true}
+  # On-chain data
+  - {username: ki_young_ju, name: Ki Young Ju, role: onchain, core: true}
+  - {username: glassnode, name: Glassnode, role: onchain, core: true}
+  - {username: woonomic, name: Willy Woo, role: onchain}
+  - {username: _Checkmatey_, name: Checkmate, role: onchain}
+  - {username: lookonchain, name: Lookonchain, role: onchain, core: true}
+  - {username: whale_alert, name: Whale Alert, role: onchain}
+  # Policy and regulation
+  - {username: realDonaldTrump, name: Donald Trump, role: policy, core: true}
+  - {username: USTreasury, name: US Treasury, role: policy}
+  - {username: SECGov, name: SEC, role: policy, core: true}
+  - {username: federalreserve, name: Federal Reserve, role: policy, core: true}
+  - {username: SenLummis, name: Cynthia Lummis, role: policy, core: true}
+  - {username: NickTimiraos, name: Nick Timiraos, role: policy, core: true}
+  # Flash news
+  - {username: DeItaone, name: Walter Bloomberg, role: flash}
+  - {username: tier10k, name: Tier10k, role: flash}
+  - {username: WatcherGuru, name: Watcher.Guru, role: flash}
+  - {username: WuBlockchain, name: Wu Blockchain, role: flash}
+  - {username: KobeissiLetter, name: The Kobeissi Letter, role: flash}
+  # Protocol and early figures
+  - {username: adam3us, name: Adam Back, role: protocol}
+  - {username: jack, name: Jack Dorsey, role: protocol}
+  - {username: elonmusk, name: Elon Musk, role: protocol}
+  # Chinese-language
+  - {username: wublockchain12, name: 吴说区块链, role: chinese}
+  - {username: EmberCN, name: 余烬, role: chinese}
+  - {username: Phyrex_Ni, name: Phyrex, role: chinese}

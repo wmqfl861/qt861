@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qt861"
+version = "0.1.0"
+description = "Bitcoin research stack: point-in-time news archive, market data, AI synthesis and the signal table"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31",
+    "feedparser>=6.0.11",
+    "PyYAML>=6",
+    "pyarrow>=15",
+    "pandas>=2.1",
+    "numpy>=1.26",
+    "duckdb>=1.0",
+    "pydantic>=2.6",
+    "anthropic>=1.0",
+    # Windows has no system time zone database; zoneinfo needs this package there.
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+qt861 = "qt861.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+qt861 = ["ai/prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "network: needs outbound access to the real data sources (skipped unless QT861_NETWORK_TESTS=1)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008", "UP017"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["qt861"]
+known-local-folder = ["conftest", "ai_fakes"]
