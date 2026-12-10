@@ -442,6 +442,11 @@ def test_live_cycles_end_to_end(tmp_path, news, instruments):
                      "现货比特币 ETF 单日净流入创纪录", "https://news.example/a1", "周三 CPI", "没有可用的行情数据"):
         assert expected in text, expected
     assert "决策之后才出现的新闻" in text  # visible by 00:10 the next day, so it belongs here
+    # The briefing's cost is the whole decision's, the same figure as the cycle line: the
+    # weekly rebuild and the samples are in it, not the synthesis alone.
+    spend = pipeline.research.spend(run_label="live")
+    assert spend["rebuild:claude-fable-5-2"]["cost"] > 0.001
+    assert f"本次 AI 费用 {daily.cost_usd:.3f} 美元" in text
 
 
 def test_budget_exhausted_keeps_only_the_code_signal(tmp_path, news, instruments):

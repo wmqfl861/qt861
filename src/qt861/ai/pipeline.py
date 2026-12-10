@@ -365,7 +365,7 @@ class Pipeline:
                 continue
             spent = self.llm.spent_usd if self.llm is not None else 0.0
             try:
-                result = self._cycle_one(instrument, kind, as_of)
+                result = self._cycle_one(instrument, kind, as_of, spent=spent)
             except Exception as exc:  # one instrument failing must not stop the others
                 logger.exception("%s %s cycle failed", instrument.code, kind)
                 result = CycleResult(instrument.code, kind, as_of, ok=False, error=f"{type(exc).__name__}: {exc}")
@@ -377,7 +377,8 @@ class Pipeline:
             self.export()
         return results
 
-    def _cycle_one(self, instrument, kind: str, as_of: datetime) -> CycleResult:
+    def _cycle_one(self, instrument, kind: str, as_of: datetime, *, spent: float = 0.0) -> CycleResult:
+        """``spent`` is what the client had spent before this decision, for the briefing's cost line."""
         result = CycleResult(instrument.code, kind, as_of)
         if self.signals.has_run(instrument.code, kind, as_of, self.mode):
             result.skipped = True
@@ -473,6 +474,7 @@ class Pipeline:
                 source_weights=self.source_weights, now=self._now,
                 timezone=self.settings.get("briefing.timezone"),
                 copy_to=self.settings.get("briefing.copy_to") or (),
+                cost_usd=self.llm.spent_usd - spent,  # the same figure as the cycle line
             )
         return result
 
