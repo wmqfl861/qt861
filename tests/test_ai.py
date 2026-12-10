@@ -563,9 +563,12 @@ def test_unlisted_fallback_model_is_billed_and_the_call_kept(tmp_path, caplog):
     # A billed reply that cannot be read still leaves a row behind.
     transport.answer = lambda p: NS(id="m", model="claude-opus-5-5", stop_reason="end_turn", content=None,
                                     usage=NS(input_tokens=10, output_tokens=0))
+    spent = llm.spent_usd
     with pytest.raises(LLMError, match="unreadable"):
         llm.call(_request("claude-opus-5-5"))
     assert research.spend(run_label="live")["t:claude-opus-5-5"]["n"] == 3
+    # ... and what it cost, when the usage can still be read (10 input tokens at $4/M).
+    assert llm.spent_usd - spent == pytest.approx(10 * 4 / 1e6)
 
 
 def test_batch_submission_respects_the_run_budget(tmp_path):

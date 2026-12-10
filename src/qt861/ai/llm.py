@@ -304,11 +304,26 @@ class LLMClient:
         try:
             result = self._to_result(request, message, started, batch=False)
         except Exception as exc:
-            # Billed but unreadable: keep a record of the call, never lose it.
-            self._log(request, None, ok=False, error=f"unreadable response: {type(exc).__name__}: {exc}"[:2000],
-                      batch=False)
+            self._log_unreadable(request, message, started, exc, batch=False)
             raise LLMError(f"{request.purpose}: unreadable response: {type(exc).__name__}: {exc}") from exc
         return self._finish(request, result, batch=False)
+
+    def _log_unreadable(self, request: LLMRequest, message, started: float, exc: Exception, *, batch: bool) -> None:
+        """Billed but unreadable: keep a record of the call, with its usage and cost when
+        those can still be read, so that the spending caps count it."""
+        partial = None
+        try:
+            tokens, cost, fallback_used = _usage_cost(message, batch=batch)
+            partial = LLMResult(data=None, text="", model=request.model,
+                                served_model=str(getattr(message, "model", None) or request.model),
+                                stop_reason=getattr(message, "stop_reason", None), cost_usd=cost,
+                                latency_ms=int((time.monotonic() - started) * 1000),
+                                request_id=getattr(message, "id", None), fallback_used=fallback_used, **tokens)
+            self.spent_usd += cost
+        except Exception:  # no usage either: the row still records the call
+            pass
+        self._log(request, partial, ok=False, error=f"unreadable response: {type(exc).__name__}: {exc}"[:2000],
+                  batch=batch)
 
     # ----------------------------------------------------------------- batches
 
@@ -337,8 +352,7 @@ class LLMClient:
             try:
                 result = self._to_result(request, message, time.monotonic(), batch=True)
             except Exception as exc:
-                self._log(request, None, ok=False, error=f"unreadable response: {type(exc).__name__}: {exc}"[:2000],
-                          batch=True)
+                self._log_unreadable(request, message, time.monotonic(), exc, batch=True)
                 out[custom_id] = LLMError(f"unreadable response: {exc}")
                 continue
             try:
