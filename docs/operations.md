@@ -57,8 +57,8 @@ qt861 collect check    # 每个新闻源抓一次，不存储，打印结果
 qt861 x lookup         # 把 X 关注名单里的用户名解析成账号 ID，报告不存在的账号
 ```
 
-- `doctor` 里 Binance 返回 451 或 403，说明所在地区被 Binance 限制，需要换网络出口。
-- `collect check` 里失败的源，先看 `config/sources.yaml` 里它的 `verified` 和 `note`。CoinDesk、BlockBeats 和 CFTC 数据集在云端没能验证，以这里的结果为准。
+- `doctor` 把 HTTP 451 和 403 标为 `BLOCKED`，429 标为 `rate limited`，并在最后列出不能用的网站；有这类网站时它以非零状态退出。Binance 返回 451 或 403，说明所在地区被 Binance 限制，需要换网络出口。
+- `collect check` 里失败的源，先看 `config/sources.yaml` 里它的 `verified` 和 `note`。CoinDesk 和 SEC 诉讼公告在云端被拦（429、403），以这里的结果为准；BlockBeats 已停用。没有密钥的源（没有 `X_BEARER_TOKEN` 时的 X）显示为 `SKIP`。
 - 关注名单里的用户名是按记忆列的，`x lookup` 报告不存在的，在 `config/watchlists/btc_x.yaml` 里改正或删掉。`x lookup` 会记下每个账号的编号（`news\x_accounts.json`），常驻调度每 7 天再查一次（每个账号约 0.010 美元）：账号改名后按旧用户名查不到帖子，也不会报错，这时日志和 `qt861 status` 里会出现 `RENAMED @旧名 -> @新名`，到关注名单里改成新名字。
 
 ## 4. 历史数据（一次性）
@@ -109,6 +109,8 @@ qt861 run --once --no-model
 qt861 status
 ```
 
+`run --once` 把每个任务跑一次，也把每个新闻源抓一次并存储（和 `collect once` 一样）。任何一个行情序列或新闻源失败，对应的任务就记为失败，`qt861 status` 里写出失败的名称和 HTTP 状态；所以主价格源被拦这类问题不会藏在“2/3 成功”后面。
+
 `run --once` 里的研判是**测试研判**：它们写在 `数据目录\check\` 下单独的信号库里（运行标签 `check`），不进实盘信号表，也不导出给 EA。实盘信号表只追加、删不掉；实盘行只来自调度器和下面的 `ai cycle --live`，两者都只在排定的研判时刻做研判，所以任何检查都不会留下非整点的实盘行。
 
 再试一次真正的模型研判（花费约 1 美元），同样是测试研判：
@@ -147,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\stop-task.ps1
 | 想知道 | 命令或位置 |
 | --- | --- |
 | 各任务最近一次运行是否成功、下次什么时候 | `qt861 status` |
-| 各新闻源是否健康、是否连续 7 天没有漏采（计划里的上线门槛） | `qt861 collect status` |
+| 各新闻源是否健康、是否连续 7 天没有漏采（计划里的上线门槛；没有密钥、这台电脑不采集的源不计入，单独列出） | `qt861 collect status` |
 | 最新的信号 | `qt861 signals show` |
 | 当天和最近的模型花费 | `qt861 ai spend --days 7` |
 | 中文日报 | `C:\qt861-data\briefings\BTC\latest.md`，或 `qt861 ai brief` |

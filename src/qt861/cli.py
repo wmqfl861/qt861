@@ -122,9 +122,9 @@ DOCTOR_HOSTS = (
     ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml"),
     ("SEC", "https://www.sec.gov/news/pressreleases.rss"),
     ("Cointelegraph", "https://cointelegraph.com/rss"),
-    ("BlockBeats", "https://api.theblockbeats.news/v1/open-api/open-flash?page=1&size=1&type=push&lang=cn"),
     ("X API", "https://api.x.com/2/openapi.json"),
-    ("FRED", "https://api.stlouisfed.org/"),
+    # Without a key the API answers 400; its bare host name redirects to another site.
+    ("FRED", "https://api.stlouisfed.org/fred/series?series_id=DGS10&file_type=json"),
     ("CFTC", "https://publicreporting.cftc.gov/resource/gpe5-46if.json?$limit=1"),
     ("Anthropic API", "https://api.anthropic.com/v1/models"),
 )
@@ -155,14 +155,40 @@ def cmd_doctor(ctx: Context) -> int:
     print("\nnetwork (HTTP status, or the error):")
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0 (compatible; feed-collector/0.1)"
+    problems = []
     for name, url in DOCTOR_HOSTS:
         try:
-            status = session.get(url, timeout=10, stream=True).status_code
-            verdict = "reachable" if status < 500 else "server error"
-            print(f"  {name:<28} {status:>4}  {verdict}")
+            # Not following redirects: the answer of this host is what counts.
+            response = session.get(url, timeout=10, stream=True, allow_redirects=False)
+            verdict, good = probe_verdict(response.status_code, response.headers.get("Location"))
+            print(f"  {name:<28} {response.status_code:>4}  {verdict}")
         except requests.RequestException as exc:
+            good = False
             print(f"  {name:<28} FAIL  {type(exc).__name__}")
-    return 0 if ok else 1
+        if not good:
+            problems.append(name)
+    if problems:
+        print(f"\nnot usable from here: {', '.join(problems)}")
+    return 0 if ok and not problems else 1
+
+
+def probe_verdict(status: int, location: str | None = None) -> tuple[str, bool]:
+    """What a doctor probe's HTTP status means, and whether the host is usable."""
+    from urllib.parse import urlsplit
+
+    if status in (451, 403):
+        # Binance answers 451 to restricted regions; 403 is a regional, firewall or bot block.
+        return f"BLOCKED (HTTP {status}: restricted location or refused)", False
+    if status == 429:
+        return "rate limited (try again later)", False
+    if status >= 500:
+        return "server error", False
+    if 300 <= status < 400:
+        target = urlsplit(location or "").hostname
+        return (f"reachable (redirects to {target})" if target else "reachable (redirects)"), True
+    if status in (400, 401):
+        return "reachable (asks for a key)", True
+    return "reachable", True
 
 
 # --------------------------------------------------------------------- collect
@@ -171,7 +197,7 @@ def cmd_doctor(ctx: Context) -> int:
 def cmd_collect_check(ctx: Context) -> int:
     """Fetch every source once without storing anything; print what came back."""
     from .collect.base import FetchError
-    from .collect.runner import build_collectors
+    from .collect.runner import build_collectors, missing_key
     from .store.news_db import SourceState
 
     config = ctx.collect_config()
@@ -188,9 +214,11 @@ def cmd_collect_check(ctx: Context) -> int:
         except FetchError as exc:
             failures += 1
             print(f"FAIL  {source.id:<20} {exc}")
-    skipped = {s.id for s in config.enabled_sources()} - {c.source.id for c in collectors}
-    for source_id in sorted(skipped):
-        print(f"SKIP  {source_id:<20} (missing API key)")
+    # Only the sources asked for (all enabled ones by default) that could not run here.
+    wanted = set(ctx.args.source) if ctx.args.source else {s.id for s in config.enabled_sources()}
+    for source in config.sources:
+        if source.id in wanted and (missing := missing_key(source)):
+            print(f"SKIP  {source.id:<20} ({missing} is not set)")
     return 1 if failures else 0
 
 
@@ -218,13 +246,18 @@ def cmd_collect_run(ctx: Context) -> int:
 
 
 def cmd_collect_status(ctx: Context) -> int:
+    from .collect.runner import missing_key
     from .collect.status import build_status, format_status, gate_passed
 
     config = ctx.collect_config()
     now = utc_now()
+    # A source this machine has no key for is not collected here, so it cannot hold the
+    # gate back; it is listed below the table instead.
+    active = [s for s in config.enabled_sources() if not missing_key(s)]
+    inactive = {s.id: missing_key(s) for s in config.enabled_sources() if missing_key(s)}
     with ctx.news_store() as store:
-        statuses = build_status(store, config.enabled_sources(), now, window=timedelta(days=ctx.args.days))
-    print(format_status(statuses, now))
+        statuses = build_status(store, active, now, window=timedelta(days=ctx.args.days))
+    print(format_status(statuses, now, inactive=inactive))
     return 0 if gate_passed(statuses) else 2
 
 

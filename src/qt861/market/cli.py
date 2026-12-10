@@ -85,15 +85,24 @@ def cmd_status(ctx) -> int:
     since = utc_now() - timedelta(days=ctx.args.days) if ctx.args.days else None
     keys = [(d.series, d.time_column, d.interval or ("8h" if d.dataset == "fundingRate" else "5m"))
             for d in configured_datasets(ctx.settings)]
+    # Live sync writes 1-minute series; `market backfill` writes hourly ones by default,
+    # which are listed only when they exist.
+    optional = set()
     for ref in instrument.reference_prices:
-        keys.append((SeriesKey(ref["source"], "spot", "klines", ref["symbol"], "1m"), "open_time", "1m"))
+        for interval in ("1m", "1h"):
+            keys.append((SeriesKey(ref["source"], "spot", "klines", ref["symbol"], interval), "open_time", interval))
+        optional.add(keys[-1][0])
     if instrument.derivatives.get("deribit_dvol_currency"):
-        keys.append((SeriesKey("deribit", "index", "dvol", instrument.derivatives["deribit_dvol_currency"], "1m"),
-                     "open_time", "1m"))
+        for interval in ("1m", "1h"):
+            keys.append((SeriesKey("deribit", "index", "dvol", instrument.derivatives["deribit_dvol_currency"],
+                                   interval), "open_time", interval))
+        optional.add(keys[-1][0])
     if instrument.broker.get("symbol"):
         keys.append((broker_key(instrument.broker["symbol"]), "open_time", "1m"))
     for key, time_col, interval in keys:
         frame = load_series(key, ctx.paths.market, time_col, start=since, columns=None)
+        if frame.empty and key in optional:
+            continue
         report = coverage(frame, time_col, interval) if not frame.empty else {"rows": 0}
         print(f"{key.describe():<42} {json.dumps(report)}")
         if key.dataset in ("klines", "metrics") and key.source == "binance":

@@ -27,8 +27,10 @@ FRESH = pd.Timedelta(minutes=60)
 #: further apart than this, the price move in between would show up as a fake basis.
 PAIR_TOLERANCE = pd.Timedelta(minutes=2)
 FUNDING_STALE = pd.Timedelta(hours=24)
-#: Share of a 24-hour window's bars that must exist for its volume to be compared.
-VOLUME_COVERAGE = 0.95
+#: Share of a window the data must cover for a value over it to be given. A price feed
+#: that stopped hours ago must not show a 4-hour return of 0.0 (both ends would be the
+#: same old bar) or a "24-hour" volume that sums half a day: such values are left out.
+WINDOW_COVERAGE = 0.95
 
 
 def _pct(new: float | None, old: float | None) -> float | None:
@@ -131,15 +133,24 @@ class MarketView:
             out["note"] = "no exchange bars before as_of"
             return out
         last = float(closes.iloc[-1])
+        age = t - closes.index[-1]
         out["price"] = _round(last, 2)
-        out["price_age_minutes"] = _round((t - closes.index[-1]).total_seconds() / 60, 1)
+        out["price_age_minutes"] = _round(age.total_seconds() / 60, 1)
+
+        def covered(delta: timedelta) -> bool:
+            """Does the data reach far enough towards ``t`` for a window of this length?"""
+            return age <= (1 - WINDOW_COVERAGE) * pd.Timedelta(delta)
+
+        if not covered(timedelta(hours=4)):
+            out["note"] = (f"exchange price is {age.total_seconds() / 60:.0f} min old: "
+                           "values over windows it no longer covers are left out")
 
         def back(delta: timedelta) -> float | None:
             prior = closes[: t - pd.Timedelta(delta)]
             return float(prior.iloc[-1]) if len(prior) else None
 
         out["return_pct"] = {
-            name: _pct(last, back(delta))
+            name: _pct(last, back(delta)) if covered(delta) else None
             for name, delta in (("4h", timedelta(hours=4)), ("1d", timedelta(days=1)),
                                 ("3d", timedelta(days=3)), ("1w", timedelta(weeks=1)),
                                 ("1m", timedelta(days=30)))
@@ -147,15 +158,19 @@ class MarketView:
         hourly = closes[t - pd.Timedelta(days=30):].resample("1h").last().dropna()
         rets = np.log(hourly).diff().dropna()
         out["realized_vol_annual_pct"] = {
-            "1d": _round(rets[-24:].std(ddof=0) * math.sqrt(24 * 365) * 100, 2) if len(rets) >= 12 else None,
-            "1w": _round(rets[-168:].std(ddof=0) * math.sqrt(24 * 365) * 100, 2) if len(rets) >= 48 else None,
+            "1d": _round(rets[-24:].std(ddof=0) * math.sqrt(24 * 365) * 100, 2)
+            if len(rets) >= 12 and covered(timedelta(days=1)) else None,
+            "1w": _round(rets[-168:].std(ddof=0) * math.sqrt(24 * 365) * 100, 2)
+            if len(rets) >= 48 and covered(timedelta(weeks=1)) else None,
         }
-        week = closes[t - pd.Timedelta(days=7):]
-        month = closes[t - pd.Timedelta(days=30):]
-        out["range_position"] = {
-            "1w": _round((last - week.min()) / (week.max() - week.min()), 3) if week.max() > week.min() else None,
-            "1m": _round((last - month.min()) / (month.max() - month.min()), 3) if month.max() > month.min() else None,
-        }
+
+        def position(delta: timedelta) -> float | None:
+            window = closes[t - pd.Timedelta(delta):]
+            if not covered(delta) or not window.max() > window.min():
+                return None
+            return _round((last - window.min()) / (window.max() - window.min()), 3)
+
+        out["range_position"] = {"1w": position(timedelta(days=7)), "1m": position(timedelta(days=30))}
         out["volume"] = self._volume(t)
         out["derivatives"] = self._derivatives(t)
         out["usd_reference"] = self._references(t)
@@ -177,11 +192,14 @@ class MarketView:
         window = (t - (month["open_time"] + step)) // pd.Timedelta(days=1)
         grouped = month.groupby(window.to_numpy())["quote_volume"]
         sums, counts = grouped.sum(), grouped.count()
-        whole = sums[(counts >= VOLUME_COVERAGE * (pd.Timedelta(days=1) / step)) & (sums > 0)]
-        baseline = whole.drop(0, errors="ignore")
+        whole = sums[(counts >= WINDOW_COVERAGE * (pd.Timedelta(days=1) / step)) & (sums > 0)]
+        if 0 not in whole.index:
+            # The last 24 hours are not (nearly) all there: their sums would be too small.
+            return {"quote_volume_24h": None, "volume_z_vs_30d": None, "taker_buy_share_24h": None}
+        baseline = whole.drop(0)
         last_day = float(recent["quote_volume"].sum())
         z = None
-        if 0 in whole.index and len(baseline) >= 10 and baseline.std(ddof=0) > 0:
+        if len(baseline) >= 10 and baseline.std(ddof=0) > 0:
             z = (last_day - baseline.mean()) / baseline.std(ddof=0)
         taker = None
         if "taker_buy_volume" in recent and recent["volume"].sum() > 0:

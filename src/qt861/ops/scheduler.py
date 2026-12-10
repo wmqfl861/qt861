@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import traceback
 from collections.abc import Callable, Sequence
@@ -212,10 +213,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
                 results = []
                 for instrument in instruments:
                     results += sync.sync_instrument(instrument, derivatives=derivatives, references=not derivatives)
-                failed = [r for r in results if r.error]
-                if failed and len(failed) == len(results):
-                    raise RuntimeError("; ".join(r.describe() for r in failed)[:400])
-                return f"{len(results) - len(failed)}/{len(results)} series updated"
+                return _sync_summary(results)
             return run
 
         jobs.append(Job("market_sync", "market", market(False),
@@ -375,7 +373,10 @@ def run_all(ctx, plan: Plan, *, stop: threading.Event | None = None, status_path
         plan.check = True
     jobs = build_jobs(ctx, plan)
     if once:
-        # Every job one time, now.
+        # Every job one time, now; the news sources first, so that extraction and the
+        # decisions see what they brought.
+        if plan.news:
+            jobs.insert(0, Job("news", "news", _news_once(ctx), timedelta(minutes=5)))
         failures = 0
         for job in jobs:
             lane = Lane(job.lane, [job], stop, status)
@@ -408,6 +409,47 @@ def run_all(ctx, plan: Plan, *, stop: threading.Event | None = None, status_path
     for thread in threads:
         thread.join(timeout=60)
     return 1 if crashed else 0
+
+
+def _brief(error: str) -> str:
+    """The HTTP status of a failure if it has one, else the start of its text."""
+    match = re.search(r"HTTP \d{3}", error)
+    return match.group(0) if match else " ".join(error.split())[:80]
+
+
+def _sync_summary(results) -> str:
+    """Summary of one market sync run. Any series that failed fails the job, so that
+    ``qt861 status`` shows it: a source that stays down (the price feed blocked in one
+    region, say) must not hide behind the series that still work."""
+    failed = [r for r in results if r.error]
+    text = f"{len(results) - len(failed)}/{len(results)} series updated"
+    notes = [f"{r.series}: {r.note}" for r in results if r.note and not r.error]
+    if notes:
+        text += "; " + "; ".join(notes)
+    if failed:
+        names = ", ".join(f"{r.series} ({_brief(r.error)})" for r in failed)
+        raise RuntimeError(f"failed: {names}; {text}")
+    return text
+
+
+def _news_once(ctx) -> Callable[[datetime], str]:
+    """``run --once``: every news source fetched one time and stored, as ``collect once``."""
+
+    def run(_due: datetime) -> str:
+        from ..collect.runner import Runner, build_collectors
+
+        config = ctx.collect_config()
+        with ctx.news_store() as store:
+            outcomes = Runner(store, build_collectors(config, ctx.http())).run_once(force=True)
+        failed = [o for o in outcomes if not o.ok]
+        text = (f"{len(outcomes) - len(failed)}/{len(outcomes)} sources ok, "
+                f"{sum(o.stats.n_new for o in outcomes)} new items")
+        if failed:
+            names = ", ".join(f"{o.source_id} ({_brief(o.error or '')})" for o in failed)
+            raise RuntimeError(f"failed: {names}; {text}")
+        return text
+
+    return run
 
 
 def _news_lane(ctx, stop: threading.Event, status: StatusFile) -> None:

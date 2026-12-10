@@ -51,10 +51,12 @@ qt861 backup --to <文件夹>
 
 ## 当前状态
 
-已完成计划的阶段 0 至 4 的代码，92 个自动测试通过。开发环境是云端容器，交易所、新闻网站和 Anthropic API 大多不能访问，所以：
+已完成计划的阶段 0 至 4 的代码，154 个自动测试通过。2026-12-10 在云端用真实数据源试跑了一遍（没有任何密钥）：
 
-- **已经用真实数据验证**：Binance 公开归档的下载和解析（经 S3 地址），以及在这批数据上的行情快照和回测评估；Cointelegraph、The Block、Decrypt、Bitcoin Magazine 等 RSS 源的地址（`config/sources.yaml` 里标了 `verified` 的）。
-- **只用测试数据验证**：模型调用（用假的传输层，不花钱）、X 接口、BlockBeats、GDELT、FRED、CFTC、Deribit、Coinbase、Kraken、MT5 导入，以及 Windows 上的计划任务脚本。第一次在那台 Windows 电脑上运行 `qt861 doctor`、`qt861 collect check`、`qt861 x lookup` 时会暴露这些接口的实际问题。
+- **已经用真实数据验证**：Binance 公开归档的下载、校验和解析，以及在这批数据上的行情快照和回测评估；Coinbase、Kraken 实时 K 线和 Deribit DVOL 的同步与补采；CFTC 持仓报告；11 个 RSS 源（`config/sources.yaml` 里 `verified` 为 2026-12-10 的）；不调用模型的 `run --once`。
+- **只用测试数据验证**：模型调用（用假的传输层，不花钱）、X 接口、FRED、GDELT 的返回内容、Binance 实时接口（云端所在地区被 Binance 限制，返回 451）、MT5 导入，以及 Windows 上的计划任务脚本。第一次在那台 Windows 电脑上运行 `qt861 doctor`、`qt861 collect check`、`qt861 x lookup` 时会暴露这些接口的实际问题。
+- **在云端被拦的源**：CoinDesk（机器人验证）、SEC 诉讼公告（403）和 GDELT（限流），要在那台电脑的网络上用 `qt861 collect check` 确认。
+- **已停用**：BlockBeats 原来的开放接口失效了（域名解析不到），新的 Pro 接口要付费密钥，见 `config/sources.yaml` 里的说明。
 - **X 关注名单**的 38 个用户名是按记忆列的，需要 `qt861 x lookup` 核对。
 
 ## 开发

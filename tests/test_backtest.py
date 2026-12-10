@@ -518,9 +518,16 @@ def test_weekly_x_account_check_is_not_repeated_on_restart(tmp_path, monkeypatch
     lookups = []
 
     def handler(url, params, headers):
-        lookups.append(url)
-        names = params.get("usernames", "").split(",")
-        return response({"data": [{"id": str(i), "username": n} for i, n in enumerate(names)]})
+        if "/users" in url:  # the account check
+            lookups.append(url)
+            names = params.get("usernames", "").split(",")
+            return response({"data": [{"id": str(i), "username": n} for i, n in enumerate(names)]})
+        # `run --once` also fetches every news source one time: answer with empty pages.
+        if "api.x.com" in url:
+            return response({"meta": {"result_count": 0}})
+        if "gdeltproject" in url:
+            return response({})
+        return response('<?xml version="1.0"?><rss version="2.0"><channel><title>t</title></channel></rss>')
 
     data = ["--data", str(tmp_path / "data")]
     assert cli.main([*data, "init"]) == 0
@@ -534,6 +541,47 @@ def test_weekly_x_account_check_is_not_repeated_on_restart(tmp_path, monkeypatch
     assert len(lookups) == count
     assert cli.main([*data, "status"]) == 0
     assert "x_accounts" in capsys.readouterr().out
+
+
+def test_market_sync_fails_when_any_series_fails():
+    # Live run 2026-12-10: Binance answered 451 to every request, yet market_sync showed
+    # "ok, failures=0, 2/3 series updated": the status hid that the price feed was down.
+    from qt861.market.live import SyncResult
+    from qt861.ops.scheduler import _sync_summary
+
+    ok = SyncResult("coinbase/spot/klines/BTC-USD/1m", rows=5)
+    gap = SyncResult("kraken/spot/klines/XBTUSD/1m", rows=3, note="GAP 2026-12-07 11:27 to 2026-12-09 23:27 UTC")
+    assert _sync_summary([ok, gap]) == "2/2 series updated; kraken/spot/klines/XBTUSD/1m: GAP 2026-12-07 11:27 to 2026-12-09 23:27 UTC"
+    down = SyncResult("binance spot klines", error='FetchError: HTTP 451: {\n  "code": 0,\n  "msg": "Service unavailable"')
+    with pytest.raises(RuntimeError) as failure:
+        _sync_summary([down, ok, gap])
+    assert str(failure.value).startswith("failed: binance spot klines (HTTP 451); 2/3 series updated")
+
+
+def test_run_once_fetches_the_news_sources_too(tmp_path, monkeypatch, capsys):
+    # Live run: `run --once` ran every job except the news sources, though its help says
+    # it runs every job one time.
+    from conftest import FakeHttp, response
+
+    feed = ('<?xml version="1.0"?><rss version="2.0"><channel><title>t</title><item><title>Bitcoin</title>'
+            '<link>https://example.com/a</link><guid>a</guid><pubDate>Wed, 09 Dec 2026 10:00:00 GMT</pubDate>'
+            '</item></channel></rss>')
+
+    def handler(url, params, headers):
+        if "gdeltproject" in url:
+            return response({})
+        if "sec.gov/enforcement" in url:
+            return response("Request Rate Threshold Exceeded", status=403)
+        return response(feed)
+
+    data = ["--data", str(tmp_path / "data")]
+    assert cli.main([*data, "init"]) == 0
+    monkeypatch.delenv("X_BEARER_TOKEN", raising=False)
+    monkeypatch.setattr(cli.Context, "http", lambda self: FakeHttp(handler))
+    assert cli.main([*data, "run", "--once", "--no-market", "--no-imports", "--no-ai"]) == 1
+    assert cli.main([*data, "status"]) == 1
+    news = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("news "))
+    assert "FAILED" in news and "failed: sec_litigation (HTTP 403); 14/15 sources ok, 13 new items" in news
 
 
 def test_only_one_scheduler_per_data_directory(tmp_path):

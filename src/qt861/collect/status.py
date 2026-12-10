@@ -8,7 +8,7 @@ fetch or its last overflow, whichever is later.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -67,7 +67,11 @@ def gate_passed(statuses: Sequence[SourceStatus]) -> bool:
     return bool(statuses) and all(status.verdict == "OK" for status in statuses)
 
 
-def format_status(statuses: Sequence[SourceStatus], now: datetime) -> str:
+def format_status(
+    statuses: Sequence[SourceStatus], now: datetime, *, inactive: Mapping[str, str] | None = None
+) -> str:
+    """The table, the gate verdict, and the sources not collected here (``inactive``:
+    source id -> the environment variable it lacks), which the gate leaves out."""
     header = (
         f"{'source':<22} {'verdict':<7} {'clean_d':>7} {'ok':>5} {'fail':>5} "
         f"{'new':>6} {'chg':>5} {'leak':>4} {'max_gap_min':>11}  last_ok (UTC)"
@@ -85,6 +89,8 @@ def format_status(statuses: Sequence[SourceStatus], now: datetime) -> str:
         if health.last_error:
             lines.append(f"{'':<22} last error: {health.last_error[:120]}")
     lines.append("")
+    for source_id, missing in sorted((inactive or {}).items()):
+        lines.append(f"NOT COLLECTED HERE: {source_id} ({missing} is not set); not part of the gate.")
     if gate_passed(statuses):
         lines.append(f"GATE PASSED: every source alive and clean for {GATE_DAYS} days.")
     else:

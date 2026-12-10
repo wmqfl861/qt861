@@ -3,7 +3,7 @@
 # Every source keeps two clocks per item: the time the source says it published, and the
 # time this system first saw it. Intervals are in seconds.
 #
-# `verified` is the last date a person confirmed the address returns a valid feed.
+# `verified` is the last date the address returned a valid feed (`collect check` or a run).
 # Sources without it have not been checked; the first run on the collection machine
 # (`python -m qt861 collect check`) tells you whether they work.
 
@@ -25,35 +25,35 @@ sources:
     category: media
     url: https://cointelegraph.com/rss
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: theblock
     kind: rss
     name: The Block
     category: media
     url: https://www.theblock.co/rss.xml
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: decrypt
     kind: rss
     name: Decrypt
     category: media
     url: https://decrypt.co/feed
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: bitcoin_magazine
     kind: rss
     name: Bitcoin Magazine
     category: media
     url: https://bitcoinmagazine.com/feed
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: coindesk
     kind: rss
     name: CoinDesk
     category: media
     url: https://www.coindesk.com/arc/outboundfeeds/rss/
     lang: en
-    note: "not verified: the check on 2026-12-09 failed from the cloud environment"
+    note: "not verified: HTTP 429 bot check (Vercel) from the cloud on 2026-12-09 and 2026-12-10"
 
   # ------------------------------------------------------ official announcements
   - id: fed_press
@@ -63,7 +63,7 @@ sources:
     url: https://www.federalreserve.gov/feeds/press_all.xml
     interval_seconds: 600
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: fed_speeches
     kind: rss
     name: Federal Reserve speeches
@@ -71,7 +71,7 @@ sources:
     url: https://www.federalreserve.gov/feeds/speeches.xml
     interval_seconds: 900
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: fed_testimony
     kind: rss
     name: Federal Reserve testimony
@@ -79,7 +79,7 @@ sources:
     url: https://www.federalreserve.gov/feeds/testimony.xml
     interval_seconds: 1800
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: sec_press
     kind: rss
     name: SEC press releases
@@ -87,7 +87,7 @@ sources:
     url: https://www.sec.gov/news/pressreleases.rss
     interval_seconds: 600
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: sec_speeches
     kind: rss
     name: SEC speeches and statements
@@ -95,7 +95,7 @@ sources:
     url: https://www.sec.gov/news/speeches-statements.rss
     interval_seconds: 900
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: sec_litigation
     kind: rss
     name: SEC litigation releases
@@ -104,13 +104,15 @@ sources:
     interval_seconds: 1800
     lang: en
     verified: "2026-12-09"
+    note: "HTTP 403 from the cloud on 2026-12-10 (Akamai threshold); set QT861_USER_AGENT if it does that on the collection machine"
 
   # ------------------------------------------------------------- key people
   - id: trumps_truth
     kind: rss
     name: Trump's Truth (Truth Social archive)
     category: person
-    url: https://trumpstruth.org/feed
+    # The address without www answers with a redirect to this one.
+    url: https://www.trumpstruth.org/feed
     interval_seconds: 300
     lang: en
     verified: "2026-12-09"
@@ -121,7 +123,7 @@ sources:
     url: https://cryptohayes.substack.com/feed
     interval_seconds: 3600
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
   - id: lyn_alden
     kind: rss
     name: Lyn Alden
@@ -129,7 +131,7 @@ sources:
     url: https://www.lynalden.com/feed/
     interval_seconds: 3600
     lang: en
-    verified: "2026-12-09"
+    verified: "2026-12-10"
 
   # ------------------------------------------------------------- news indexes
   - id: gdelt_bitcoin
@@ -143,17 +145,23 @@ sources:
     note: "titles and links only; the live response shape is not verified yet"
 
   # ------------------------------------------------------- Chinese flash news
+  # Off: the host of this open endpoint no longer resolves (checked 2026-12-10, so it fails
+  # on every machine). BlockBeats now serves newsflashes through its Pro API, which needs
+  # a key from theblockbeats.info (paid plans): http://api-pro.theblockbeats.info,
+  # header "api-key", path /v1/newsflash. Supporting it means a small change to the
+  # collector and a check against real responses once a key exists.
   - id: blockbeats_flash
     kind: blockbeats
     name: BlockBeats newsflash (律动快讯)
     category: flash
     url: https://api.theblockbeats.news/v1/open-api/open-flash
+    enabled: false
     lang: cn
     interval_seconds: 120
     type: push
     size: 50
     pages: 2
-    note: "endpoint taken from the open-source BlockBeats MCP client; no published pricing"
+    note: "open endpoint gone (host does not resolve, 2026-12-10); Pro API needs a key"
 
   # ----------------------------------------------------------------------- X
   # Needs X_BEARER_TOKEN (pay-per-use API). Without it the source is skipped.

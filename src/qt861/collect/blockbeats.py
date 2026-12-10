@@ -3,9 +3,11 @@
 Endpoint and response shape follow the open-source BlockBeats MCP client
 (``https://api.theblockbeats.news/v1/open-api/open-flash``, parameters ``page``,
 ``size``, ``type``, ``lang``; response ``{"status": 0, "data": {"data": [...]}}`` with
-``id``, ``title``, ``content``, ``link`` and ``create_time`` in Unix seconds). BlockBeats
-publishes no pricing for it; it worked without a key in that client. Treat the source as
-unverified until the first run on the collection machine succeeds.
+``id``, ``title``, ``content``, ``link`` and ``create_time`` in Unix seconds).
+
+That open endpoint is gone: its host no longer resolves (checked 2026-12-10), so the
+source is switched off in ``sources.yaml``. BlockBeats now serves newsflashes through a
+Pro API that needs a key (see the note there).
 """
 
 from __future__ import annotations

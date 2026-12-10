@@ -110,3 +110,99 @@ def test_log_rotation_survives_a_file_another_process_holds(tmp_path, capsys):
     finally:
         logger.removeHandler(handler)
         handler.close()
+
+
+# ------------------------------------------------- live run on real data, 2026-12-10
+
+
+def test_doctor_flags_blocked_and_rate_limited_hosts(tmp_path, monkeypatch, capsys):
+    # Binance answered 451 (restricted location) and doctor still printed "reachable".
+    import requests
+
+    class Answer:
+        def __init__(self, status: int, location: str | None = None) -> None:
+            self.status_code = status
+            self.headers = {"Location": location} if location else {}
+
+    def get(self, url, **kwargs):
+        assert kwargs.get("allow_redirects") is False  # the host's own answer counts
+        if "api.binance.com" in url or "fapi.binance.com" in url:
+            return Answer(451)
+        if "gdeltproject" in url:
+            return Answer(429)
+        if "cointelegraph" in url:
+            return Answer(301, "https://www.cointelegraph.com/rss")
+        if "anthropic" in url:
+            return Answer(401)
+        if "deribit" in url:
+            raise requests.ConnectionError("refused")
+        return Answer(200)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert run(tmp_path, "init") == 0
+    assert run(tmp_path, "doctor") == 1
+    lines = {line.strip()[:28].strip(): line for line in capsys.readouterr().out.splitlines()
+             if line.startswith("  ")}
+    assert "451  BLOCKED (HTTP 451" in lines["Binance spot API"]
+    assert "429  rate limited" in lines["GDELT"]
+    assert "reachable (redirects to www.cointelegraph.com)" in lines["Cointelegraph"]
+    assert "401  reachable (asks for a key)" in lines["Anthropic API"]
+    assert "FAIL  ConnectionError" in lines["Deribit"]
+    assert lines["Kraken"].endswith("200  reachable")
+    assert "BlockBeats" not in lines  # its endpoint is gone and the source is off
+    out = capsys.readouterr().out
+    assert out == ""
+    assert run(tmp_path, "doctor") == 1
+    assert "not usable from here: Binance spot API, Binance futures API, Deribit, GDELT" in capsys.readouterr().out
+    assert cli.probe_verdict(403) == ("BLOCKED (HTTP 403: restricted location or refused)", False)
+    assert cli.probe_verdict(503) == ("server error", False)
+    assert cli.probe_verdict(400) == ("reachable (asks for a key)", True)
+
+
+def test_collect_check_names_only_the_sources_asked_for(tmp_path, monkeypatch, capsys):
+    # `collect check --source gdelt_bitcoin` printed every other source as
+    # "SKIP (missing API key)".
+    from conftest import FakeHttp, response
+
+    monkeypatch.delenv("X_BEARER_TOKEN", raising=False)
+    monkeypatch.setattr(cli.Context, "http", lambda self: FakeHttp(lambda *a: response({})))
+    assert run(tmp_path, "init") == 0
+    assert run(tmp_path, "collect", "check", "--source", "gdelt_bitcoin") == 0
+    out = capsys.readouterr().out
+    assert "OK    gdelt_bitcoin" in out and "SKIP" not in out and "cointelegraph" not in out
+    assert run(tmp_path, "collect", "check", "--source", "x_btc") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("SKIP  x_btc") and "(X_BEARER_TOKEN is not set)" in out
+
+
+def test_collect_status_gate_leaves_out_sources_without_a_key(tmp_path, monkeypatch, capsys):
+    # x_btc, never run for want of a token, kept the 7-clean-days gate shut for good.
+    monkeypatch.delenv("X_BEARER_TOKEN", raising=False)
+    assert run(tmp_path, "init") == 0
+    assert run(tmp_path, "collect", "status") == 2
+    out = capsys.readouterr().out
+    assert "NOT COLLECTED HERE: x_btc (X_BEARER_TOKEN is not set); not part of the gate." in out
+    gate = next(line for line in out.splitlines() if line.startswith("GATE NOT PASSED"))
+    assert "x_btc" not in gate and "blockbeats_flash" not in out
+    monkeypatch.setenv("X_BEARER_TOKEN", "TOKEN")
+    assert run(tmp_path, "collect", "status") == 2
+    gate = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("GATE NOT PASSED"))
+    assert "x_btc" in gate
+
+
+def test_market_status_lists_backfilled_hourly_series(tmp_path, capsys):
+    # `market backfill` writes hourly series by default; `market status` never showed them.
+    import pandas as pd
+
+    from qt861.market.store import SeriesKey, write_parquet
+
+    assert run(tmp_path, "init") == 0
+    key = SeriesKey("coinbase", "spot", "klines", "BTC-USD", "1h")
+    hours = pd.date_range(ts("2026-12-01 00:00"), periods=24, freq="1h").astype("datetime64[ms, UTC]")
+    write_parquet(key.live_folder(tmp_path / "data" / "market") / "2026-12-01.parquet",
+                  pd.DataFrame({"open_time": hours, "close": 1.0}))
+    assert run(tmp_path, "market", "status") == 0
+    out = capsys.readouterr().out
+    assert "coinbase/spot/klines/BTC-USD/1h" in out and '"rows": 24' in out
+    assert "deribit/index/dvol/BTC/1h" not in out  # hourly series are listed once they exist
+    assert "deribit/index/dvol/BTC/1m" in out
