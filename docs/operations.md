@@ -58,6 +58,7 @@ qt861 x lookup         # 把 X 关注名单里的用户名解析成账号 ID，�
 ```
 
 - `doctor` 把 HTTP 451 和 403 标为 `BLOCKED`，并在最后列出不能用的网站，有这类网站时以非零状态退出；429 标为 `rate limited`，是暂时的，单独列出，不影响退出状态。Binance 返回 451 或 403，说明所在地区被 Binance 限制，需要换网络出口。
+- 设了 `FRED_API_KEY` 时，`doctor` 带着密钥探测 FRED：`reachable (key accepted)` 表示密钥可用，`KEY REJECTED` 表示密钥无效（输出里不会出现密钥本身）。没设密钥时 FRED 显示 400 `asks for a key`，属正常。
 - `collect check` 里失败的源，先看 `config/sources.yaml` 里它的 `verified` 和 `note`。CoinDesk 和 SEC 诉讼公告在云端被拦（429、403），以这里的结果为准；BlockBeats 已停用。没有密钥的源（没有 `X_BEARER_TOKEN` 时的 X）显示为 `SKIP`。
 - 关注名单里的用户名是按记忆列的，`x lookup` 报告不存在的，在 `config/watchlists/btc_x.yaml` 里改正或删掉。`x lookup` 会记下每个账号的编号（`news\x_accounts.json`），常驻调度每 7 天再查一次（每个账号约 0.010 美元）：账号改名后按旧用户名查不到帖子，也不会报错，这时日志和 `qt861 status` 里会出现 `RENAMED @旧名 -> @新名`，到关注名单里改成新名字。
 
@@ -77,6 +78,8 @@ qt861 macro cftc
 # 看各数据序列的覆盖情况
 qt861 market status
 ```
+
+`macro fred` 第一次下载每个序列的全部历史版本。FRED 一次请求最多覆盖 2000 个版本日，日度序列（DFF、DGS10 等）有 5000 多个，所以程序先取版本日列表，再分段下载、合并。之后再运行只取最新一个已存版本日以来的数据；加 `--full` 全部重新下载。某个序列失败时，其余序列照常下载，最后列出失败的序列并以非零状态退出；常驻运行里的 fred 任务也一样，`qt861 status` 里写出失败的序列。
 
 经纪商数据：让本地 agent 按 broker-export.md 导出至少 6 个月的 1 分钟 K 线、tick、品种规格，并开始每小时记录服务器时间，然后：
 

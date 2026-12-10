@@ -128,6 +128,8 @@ DOCTOR_HOSTS = (
     ("CFTC", "https://publicreporting.cftc.gov/resource/gpe5-46if.json?$limit=1"),
     ("Anthropic API", "https://api.anthropic.com/v1/models"),
 )
+#: Hosts probed with their key when it is set: query parameter, environment variable.
+DOCTOR_KEYS = {"FRED": ("api_key", "FRED_API_KEY")}
 
 
 def cmd_doctor(ctx: Context) -> int:
@@ -157,10 +159,16 @@ def cmd_doctor(ctx: Context) -> int:
     session.headers["User-Agent"] = "Mozilla/5.0 (compatible; feed-collector/0.1)"
     found: dict[str, list[str]] = {"bad": [], "limited": []}
     for name, url in DOCTOR_HOSTS:
+        # A host whose key is set is asked with it, to show whether the key works. The
+        # key never reaches the output: only the status is printed.
+        param, key_var = DOCTOR_KEYS.get(name, (None, None))
+        key = os.environ.get(key_var) if key_var else None
         try:
             # Not following redirects: the answer of this host is what counts.
-            response = session.get(url, timeout=10, stream=True, allow_redirects=False)
-            verdict, state = probe_verdict(response.status_code, response.headers.get("Location"))
+            response = session.get(url, params={param: key} if key else None, timeout=10,
+                                   stream=True, allow_redirects=False)
+            verdict, state = probe_verdict(response.status_code, response.headers.get("Location"),
+                                           with_key=bool(key))
             print(f"  {name:<28} {response.status_code:>4}  {verdict}")
         except requests.RequestException as exc:
             state = "bad"
@@ -173,11 +181,16 @@ def cmd_doctor(ctx: Context) -> int:
     return 0 if ok and not found["bad"] else 1
 
 
-def probe_verdict(status: int, location: str | None = None) -> tuple[str, str]:
+def probe_verdict(status: int, location: str | None = None, *, with_key: bool = False) -> tuple[str, str]:
     """What a doctor probe's HTTP status means, and the host's state: ``ok``,
-    ``limited`` (rate limited: passes) or ``bad`` (blocked, failing)."""
+    ``limited`` (rate limited: passes) or ``bad`` (blocked, failing). ``with_key``: the
+    probe sent the host's API key."""
     from urllib.parse import urlsplit
 
+    if with_key and status == 200:
+        return "reachable (key accepted)", "ok"
+    if with_key and status in (400, 401):
+        return f"KEY REJECTED (HTTP {status})", "bad"
     if status in (451, 403):
         # Binance answers 451 to restricted regions; 403 is a regional, firewall or bot block.
         return f"BLOCKED (HTTP {status}: restricted location or refused)", "bad"
@@ -349,15 +362,31 @@ def cmd_x_backfill(ctx: Context) -> int:
 
 
 def cmd_macro_fred(ctx: Context) -> int:
-    from .macro.fred import fetch_vintages, save_series
+    import os
 
+    from .collect.base import FetchError
+    from .macro.fred import update_series
+
+    if not os.environ.get("FRED_API_KEY"):
+        print("FRED_API_KEY is not set (free key: https://fred.stlouisfed.org/docs/api/api_key.html)")
+        return 1
     instrument = ctx.instrument(ctx.args.instrument)
     series_ids = ctx.args.series or list(instrument.fred_series)
     http = ctx.http()
+    failed = []
     for series_id in series_ids:
-        series = fetch_vintages(http, series_id)
-        path = save_series(ctx.paths.macro, series)
-        print(f"{series_id:<10} {len(series.frame):>7} vintage rows -> {path}")
+        try:
+            print(update_series(http, ctx.paths.macro, series_id, full=ctx.args.full).describe())
+        except FetchError as exc:  # one series down must not stop the others
+            failed.append(series_id)
+            print(f"{series_id:<10} FAILED: {exc}")
+        except Exception as exc:
+            logger.exception("macro fred %s failed", series_id)
+            failed.append(series_id)
+            print(f"{series_id:<10} FAILED: {type(exc).__name__}: {exc}")
+    if failed:
+        print(f"\n{len(failed)} of {len(series_ids)} series failed: {', '.join(failed)}")
+        return 1
     return 0
 
 
@@ -470,6 +499,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = macro.add_parser("fred", help="download all vintages of the instrument's FRED series")
     p.add_argument("--instrument", default="BTC")
     p.add_argument("--series", nargs="*")
+    p.add_argument("--full", action="store_true",
+                   help="download every vintage again (default: only from the newest stored vintage on)")
     p.set_defaults(func=cmd_macro_fred)
     p = macro.add_parser("cftc", help="download CFTC positioning reports")
     p.add_argument("--instrument", default="BTC")

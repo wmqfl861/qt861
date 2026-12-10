@@ -161,6 +161,43 @@ def test_doctor_flags_blocked_and_rate_limited_hosts(tmp_path, monkeypatch, caps
     assert cli.probe_verdict(400) == ("reachable (asks for a key)", "ok")
 
 
+def test_doctor_tries_the_fred_key_when_it_is_set(tmp_path, monkeypatch, capsys):
+    # Doctor probed FRED without the key, so it showed 400 "asks for a key" either way
+    # and could not tell whether FRED_API_KEY works.
+    import requests
+
+    class Answer:
+        headers: dict = {}
+
+        def __init__(self, status: int) -> None:
+            self.status_code = status
+
+    sent = {}
+
+    def get(self, url, params=None, **kwargs):
+        if "stlouisfed" in url:
+            sent["params"] = params
+            return Answer(200 if (params or {}).get("api_key") == "GOODKEY123" else 400)
+        return Answer(200)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    assert run(tmp_path, "init") == 0
+    monkeypatch.delenv("FRED_API_KEY", raising=False)
+    assert run(tmp_path, "doctor") == 0
+    assert sent["params"] is None
+    assert "400  reachable (asks for a key)" in capsys.readouterr().out
+    monkeypatch.setenv("FRED_API_KEY", "GOODKEY123")
+    assert run(tmp_path, "doctor") == 0
+    out = capsys.readouterr().out
+    assert sent["params"] == {"api_key": "GOODKEY123"}
+    assert "200  reachable (key accepted)" in out and "GOODKEY123" not in out
+    monkeypatch.setenv("FRED_API_KEY", "BADKEY456")
+    assert run(tmp_path, "doctor") == 1
+    out = capsys.readouterr().out
+    assert "400  KEY REJECTED (HTTP 400)" in out and "not usable from here: FRED" in out
+    assert "BADKEY456" not in out
+
+
 def test_collect_check_names_only_the_sources_asked_for(tmp_path, monkeypatch, capsys):
     # `collect check --source gdelt_bitcoin` printed every other source as
     # "SKIP (missing API key)".
