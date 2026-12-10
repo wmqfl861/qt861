@@ -417,3 +417,66 @@ def test_trades_sharing_a_millisecond_are_all_kept(tmp_path):
     write_parquet(key.folder(tmp_path) / "2026-12-09.parquet", trades)
     stored = load_series(key, tmp_path, "transact_time")
     assert stored["agg_trade_id"].tolist() == [1, 2, 3]  # the repeated trade 3 once, both of 10:00:00.123
+
+
+# ------------------------------------------------- live run on real data, 2026-12-10
+
+
+def test_live_sync_reports_the_newest_bar_when_pages_come_newest_first(tmp_path):
+    # Deribit pages back from the newest bar; the summary showed the newest time of the
+    # last (oldest) page: "newest 12-07 16:47" for data that reached 12-10 11:26.
+    from conftest import FakeHttp
+
+    def page(start: str, count: int, continuation: str | None) -> dict:
+        first = minute_ms(start)
+        rows = [[first + i * 60_000, 50, 51, 49, 50.5] for i in range(count)]
+        return {"result": {"data": rows, "continuation": minute_ms(continuation) if continuation else None}}
+
+    pages = [page("2026-12-09 23:00", 60, "2026-12-09 23:00"), page("2026-12-09 22:00", 61, None)]
+    sync = LiveSync(FakeHttp(lambda *a: response(pages.pop(0))), tmp_path, Settings({}),
+                    now=lambda: ts("2026-12-10 00:00"))
+    result = sync.deribit_dvol("BTC", start=ts("2026-12-09 22:00"))
+    assert result.requests == 2
+    assert result.newest == "2026-12-09T23:59:00+00:00"
+    assert result.rows == 120  # 22:00 to 23:59: the 23:00 bar both pages hold counts once
+
+
+def test_live_sync_counts_a_bar_two_pages_share_once(tmp_path):
+    # Coinbase includes both ends of a page, so pages share their boundary bar: the run
+    # reported 4,334 rows for 4,320 stored bars.
+    from conftest import FakeHttp
+
+    def handler(url, params, headers):
+        start, t = pd.Timestamp(params["start"]), pd.Timestamp(params["end"])
+        rows = []
+        while t >= start:  # newest first, both ends included
+            rows.append([int(t.timestamp()), 99, 101, 100, 100.5, 2])
+            t -= pd.Timedelta(minutes=1)
+        return response(rows)
+
+    sync = LiveSync(FakeHttp(handler), tmp_path, Settings({}), now=lambda: ts("2026-12-10 00:00"))
+    result = sync.coinbase("BTC-USD", start=ts("2026-12-09 14:00"))
+    stored = load_series(SeriesKey("coinbase", "spot", "klines", "BTC-USD", "1m"), tmp_path, "open_time")
+    assert result.requests == 2
+    assert result.rows == len(stored) == 600
+
+
+def test_kraken_first_run_is_not_reported_as_a_gap(tmp_path):
+    # Kraken serves only its latest 720 bars. The first sync reported a GAP back to the
+    # bootstrap start although nothing had been stored, so nothing was missing.
+    from conftest import FakeHttp
+
+    clock = {"now": ts("2026-12-10 12:00")}
+
+    def handler(url, params, headers):
+        last = pd.Timestamp(clock["now"]) - pd.Timedelta(minutes=1)
+        rows = [[int((last - pd.Timedelta(minutes=i)).timestamp()), "100", "101", "99", "100.5", "100.2", "3", 12]
+                for i in range(719, -1, -1)]
+        return response({"error": [], "result": {"XXBTZUSD": rows, "last": int(last.timestamp())}})
+
+    sync = LiveSync(FakeHttp(handler), tmp_path, Settings({}), now=lambda: clock["now"])
+    first = sync.kraken("XBTUSD")
+    assert first.note is None and first.rows == 720
+    clock["now"] = ts("2026-12-11 12:00")  # after a day's stop the bars in between are gone
+    later = sync.kraken("XBTUSD")
+    assert later.note and later.note.startswith("GAP 2026-12-10 11:58 to 2026-12-11 00:00")

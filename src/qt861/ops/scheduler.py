@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import traceback
 from collections.abc import Callable, Sequence
@@ -32,6 +33,12 @@ logger = logging.getLogger("qt861.run")
 #: A slot is still run after a restart if it is at most this old (a live signal must be
 #: written within an hour of its decision time).
 CATCH_UP = timedelta(minutes=50)
+
+
+class JobFailed(RuntimeError):
+    """A job that ran and found a failure it can name (a source down, an import or a
+    decision that failed): logged in one line. Unexpected errors keep their traceback;
+    a feed that stays blocked must not fill the log with one every minute."""
 
 
 def next_aligned(after: datetime, every: timedelta, offset: timedelta = timedelta(0)) -> datetime:
@@ -166,6 +173,9 @@ class Lane(threading.Thread):
             summary = job.fn(due)
             ok, error = True, None
             logger.info("%s: %s", job.name, summary or "done")
+        except JobFailed as exc:
+            ok, summary, error = False, None, redact(str(exc))[:500]
+            logger.error("%s failed: %s", job.name, error)
         except Exception as exc:  # one job failing never stops the lane
             # Error text goes to the log, status/run.json and the backups: no keys in it.
             ok, summary, error = False, None, redact(f"{type(exc).__name__}: {exc}")[:500]
@@ -212,10 +222,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
                 results = []
                 for instrument in instruments:
                     results += sync.sync_instrument(instrument, derivatives=derivatives, references=not derivatives)
-                failed = [r for r in results if r.error]
-                if failed and len(failed) == len(results):
-                    raise RuntimeError("; ".join(r.describe() for r in failed)[:400])
-                return f"{len(results) - len(failed)}/{len(results)} series updated"
+                return _sync_summary(results)
             return run
 
         jobs.append(Job("market_sync", "market", market(False),
@@ -235,7 +242,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
                                    market_dir=ctx.paths.market, broker_folder=ctx.paths.imports / "broker",
                                    broker=get("broker.name", "mt5"), live=True, archive=True)
             if report.failed and not report.files:
-                raise RuntimeError(report.describe()[:500])
+                raise JobFailed(report.describe()[:500])
             return report.describe()
 
         def broker(_due: datetime) -> str:
@@ -340,7 +347,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
                 failed = [r for r in results if not r.ok]
                 text = "; ".join(r.describe() for r in results)
                 if failed:
-                    raise RuntimeError(text[:500])
+                    raise JobFailed(text[:500])
                 return text
             return run
 
@@ -375,7 +382,10 @@ def run_all(ctx, plan: Plan, *, stop: threading.Event | None = None, status_path
         plan.check = True
     jobs = build_jobs(ctx, plan)
     if once:
-        # Every job one time, now.
+        # Every job one time, now; the news sources first, so that extraction and the
+        # decisions see what they brought.
+        if plan.news:
+            jobs.insert(0, Job("news", "news", _news_once(ctx), timedelta(minutes=5)))
         failures = 0
         for job in jobs:
             lane = Lane(job.lane, [job], stop, status)
@@ -410,6 +420,47 @@ def run_all(ctx, plan: Plan, *, stop: threading.Event | None = None, status_path
     return 1 if crashed else 0
 
 
+def _brief(error: str) -> str:
+    """The HTTP status of a failure if it has one, else the start of its text."""
+    match = re.search(r"HTTP \d{3}", error)
+    return match.group(0) if match else " ".join(error.split())[:80]
+
+
+def _sync_summary(results) -> str:
+    """Summary of one market sync run. Any series that failed fails the job, so that
+    ``qt861 status`` shows it: a source that stays down (the price feed blocked in one
+    region, say) must not hide behind the series that still work."""
+    failed = [r for r in results if r.error]
+    text = f"{len(results) - len(failed)}/{len(results)} series updated"
+    notes = [f"{r.series}: {r.note}" for r in results if r.note and not r.error]
+    if notes:
+        text += "; " + "; ".join(notes)
+    if failed:
+        names = ", ".join(f"{r.series} ({_brief(r.error)})" for r in failed)
+        raise JobFailed(f"failed: {names}; {text}")
+    return text
+
+
+def _news_once(ctx) -> Callable[[datetime], str]:
+    """``run --once``: every news source fetched one time and stored, as ``collect once``."""
+
+    def run(_due: datetime) -> str:
+        from ..collect.runner import Runner, build_collectors
+
+        config = ctx.collect_config()
+        with ctx.news_store() as store:
+            outcomes = Runner(store, build_collectors(config, ctx.http())).run_once(force=True)
+        failed = [o for o in outcomes if not o.ok]
+        text = (f"{len(outcomes) - len(failed)}/{len(outcomes)} sources ok, "
+                f"{sum(o.stats.n_new for o in outcomes)} new items")
+        if failed:
+            names = ", ".join(f"{o.source_id} ({_brief(o.error or '')})" for o in failed)
+            raise JobFailed(f"failed: {names}; {text}")
+        return text
+
+    return run
+
+
 def _news_lane(ctx, stop: threading.Event, status: StatusFile) -> None:
     from ..collect.runner import Runner, build_collectors
 
@@ -420,5 +471,5 @@ def _news_lane(ctx, stop: threading.Event, status: StatusFile) -> None:
         runner.run_forever(tick_seconds=5.0, stop=stop.is_set)
 
 
-__all__ = ["CATCH_UP", "Job", "Lane", "Plan", "StatusFile", "build_jobs", "last_aligned", "next_aligned",
+__all__ = ["CATCH_UP", "Job", "JobFailed", "Lane", "Plan", "StatusFile", "build_jobs", "last_aligned", "next_aligned",
            "run_all"]

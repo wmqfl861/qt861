@@ -10,9 +10,10 @@ comes from public REST endpoints, polled by ``qt861 market sync`` or the schedul
   USDT basis;
 * the Deribit implied volatility index (DVOL).
 
-None of these hosts can be reached from the cloud research environment; the parsers
-are tested against recorded response shapes and the first real run happens on the
-collection machine (``qt861 market sync`` prints what each source returned).
+Coinbase, Kraken and Deribit were checked against the live endpoints on 2026-12-10.
+Binance REST answers HTTP 451 to the cloud research environment (restricted location),
+so its parsers are tested against recorded response shapes; ``qt861 market sync`` on the
+collection machine prints what each source returned.
 
 Only closed bars are stored: a bar whose close time is after the fetch is dropped,
 so stored history never contains a half-formed bar.
@@ -23,7 +24,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -93,14 +94,14 @@ def parse_binance_funding(rows: list[dict]) -> pd.DataFrame:
 def parse_binance_metrics(responses: dict[str, list[dict]]) -> pd.DataFrame:
     """Combine the five ``/futures/data/*`` responses into the archive's metrics columns."""
     merged: pd.DataFrame | None = None
-    for column, (endpoint, field) in METRIC_ENDPOINTS.items():
+    for column, (endpoint, name) in METRIC_ENDPOINTS.items():
         rows = responses.get(endpoint) or []
         if not rows:
             continue
         part = pd.DataFrame(rows)
         part = pd.DataFrame({
             "create_time": _ms(part["timestamp"]),
-            column: pd.to_numeric(part[field], errors="coerce").astype("float64"),
+            column: pd.to_numeric(part[name], errors="coerce").astype("float64"),
         }).drop_duplicates("create_time")
         merged = part if merged is None else merged.merge(part, on="create_time", how="outer")
     if merged is None:
@@ -183,6 +184,8 @@ class SyncResult:
     error: str | None = None
     #: A gap the source can no longer fill (it serves only recent data).
     note: str | None = None
+    #: Bar times seen so far: pages that share a boundary bar count it once.
+    _times: set = field(default_factory=set, repr=False, compare=False)
 
     def describe(self) -> str:
         if self.error:
@@ -236,9 +239,13 @@ class LiveSync:
         if step is not None:
             frame = frame[frame[time_col] + pd.Timedelta(step) <= pd.Timestamp(self._now())]
         merge_live(key, self.market_dir, frame, time_col, source_note=key.describe())
-        result.rows += len(frame)
         if len(frame):
-            result.newest = frame[time_col].max().isoformat()
+            result._times.update(frame[time_col])
+            result.rows = len(result._times)
+            # Pages can arrive newest first (Deribit): keep the newest of all of them.
+            newest = frame[time_col].max()
+            if result.newest is None or newest > pd.Timestamp(result.newest):
+                result.newest = newest.isoformat()
 
     # ---------------------------------------------------------------- binance
 
@@ -348,13 +355,15 @@ class LiveSync:
         result = SyncResult(key.describe())
         step = INTERVALS[interval]
         url = self._api("kraken_api", "https://api.kraken.com") + "/0/public/OHLC"
+        stored = latest_time(key, self.market_dir, "open_time") is not None
         since = self._start(key, "open_time", step)
         payload = self._json(url, {"pair": pair, "interval": _KRAKEN_INTERVAL[interval],
                                    "since": int(since.timestamp())})
         result.requests += 1
         frame, _ = parse_kraken_ohlc(payload)  # type: ignore[arg-type]
-        # Kraken serves only the latest 720 bars, whatever ``since`` says.
-        if len(frame) and frame["open_time"].min() > pd.Timestamp(since) + pd.Timedelta(step):
+        # Kraken serves only the latest 720 bars, whatever ``since`` says. On the first run
+        # that only means a shorter start; after a stop it is a hole in the stored series.
+        if stored and len(frame) and frame["open_time"].min() > pd.Timestamp(since) + pd.Timedelta(step):
             result.gap(since, frame["open_time"].min().to_pydatetime())
         self._store(key, frame, "open_time", result, step)
         return result

@@ -329,3 +329,27 @@ def test_ticks_sharing_a_millisecond_are_all_kept(tmp_path):
     import_folder(drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-13 00:00"))
     ticks = load_series(SeriesKey("broker", "mt5", "ticks", "BTCUSD"), market_dir, "time")
     assert ticks["bid"].tolist() == [100.0, 100.5, 101.0, 101.5]
+
+
+def test_snapshot_leaves_out_windows_a_stale_price_does_not_cover(tmp_path):
+    # Live run 2026-12-10: Binance REST was blocked and the newest bar was 688 minutes old.
+    # The snapshot still showed a 4-hour return of 0.0 (both ends the same old bar), a
+    # "1-day" return over 12.5 hours and a "24-hour" volume of half a day.
+    market_dir = tmp_path / "market"
+    store_exchange(market_dir, exchange_bars("2026-01-01 00:00", 40 * 1440))  # last close 02-10 00:00
+    fresh_at, stale_at = ts("2026-02-10 00:01"), ts("2026-02-10 11:28")
+    view = MarketView(market_dir, BTC, fresh_at, stale_at)
+    fresh = view.snapshot(fresh_at)
+    assert "note" not in fresh
+    assert None not in fresh["return_pct"].values()
+    assert None not in fresh["realized_vol_annual_pct"].values()
+    assert fresh["volume"]["quote_volume_24h"] is not None
+    stale = view.snapshot(stale_at)
+    assert stale["price"] == fresh["price"] and stale["price_age_minutes"] == 688.0
+    assert "688 min old" in stale["note"]
+    # A window keeps its value only while the data covers 95 % of it: 688 minutes is
+    # more than 5 % of a week, less than 5 % of 30 days.
+    assert [k for k, v in stale["return_pct"].items() if v is not None] == ["1m"]
+    assert stale["realized_vol_annual_pct"] == {"1d": None, "1w": None}
+    assert stale["range_position"]["1w"] is None and stale["range_position"]["1m"] is not None
+    assert stale["volume"] == {"quote_volume_24h": None, "volume_z_vs_30d": None, "taker_buy_share_24h": None}

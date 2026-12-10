@@ -29,6 +29,14 @@ logger = logging.getLogger("qt861.collect")
 MAX_BACKOFF_SECONDS = 3600
 
 
+def missing_key(source: SourceConfig) -> str | None:
+    """The environment variable this source needs and this machine lacks, if any."""
+    if source.kind == "x":
+        token_env = str(source.options.get("token_env", "X_BEARER_TOKEN"))
+        return None if os.environ.get(token_env) else token_env
+    return None
+
+
 def make_collector(source: SourceConfig, http: HttpClient, config: CollectConfig) -> Collector | None:
     """Build the collector for one source, or None when it cannot run here (no key)."""
     if source.kind == "rss":
@@ -38,9 +46,9 @@ def make_collector(source: SourceConfig, http: HttpClient, config: CollectConfig
     if source.kind == "blockbeats":
         return BlockBeatsCollector(source, http)
     if source.kind == "x":
-        token_env = str(source.options.get("token_env", "X_BEARER_TOKEN"))
-        if not os.environ.get(token_env):
-            logger.info("%s: skipped, %s is not set", source.id, token_env)
+        missing = missing_key(source)
+        if missing:
+            logger.info("%s: skipped, %s is not set", source.id, missing)
             return None
         return XCollector.from_config(source, http, config)
     raise ValueError(f"{source.id}: no collector for kind {source.kind!r}")
