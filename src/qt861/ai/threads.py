@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from ..clock import from_iso, utc_now
 from ..store.research_db import ResearchStore, ThreadVersion
 from .cluster import Event
-from .llm import LLMClient, LLMRequest, clamp
+from .llm import LLMClient, LLMRequest, answer_tokens, clamp
 from .prompts import load_prompt
 from .schemas import THREAD_STATUS, threads_schema
 
@@ -139,7 +139,7 @@ class ThreadKeeper:
             request = LLMRequest(
                 purpose="threads", model=self.model, prompt_version=self.prompt.version, system=self.prompt.text,
                 user=json.dumps(payload, ensure_ascii=False, indent=1), schema=threads_schema(),
-                effort=self.effort, max_tokens=32_000,
+                effort=self.effort, max_tokens=answer_tokens(self.model, self.effort),
             )
             result = self.llm.call(request)
             outcome.cost_usd = result.cost_usd

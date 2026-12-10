@@ -47,7 +47,8 @@ ai:
   extract_thinking_off: true
   # Signal fields are sampled this many times and the median is kept (plan: 3).
   signal_samples: 3
-  # Live spending cap per UTC day (USD). Once reached, cycles still write the code
+  # Live spending cap per UTC day (USD); the test decisions of `run --once` and `ai cycle`
+  # count against it too. Once reached, cycles still write the code
   # (bottom-up) signal but skip the model steps until the next day. Plan budget: about
   # 350 USD a month in total, of which the AI share is about 200.
   daily_budget_usd: 12

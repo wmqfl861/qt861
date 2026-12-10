@@ -312,7 +312,10 @@ def _rebuild_section(rebuild: dict) -> list[str]:
 
 def render_briefing(*, instrument, as_of: datetime, outcome, context, bottom_up: dict | None = None,
                     rebuild: dict | None = None, events: Sequence[Event] = (), source_weights: dict | None = None,
-                    links: dict | None = None, spend_24h: float | None = None, timezone: str | None = None) -> str:
+                    links: dict | None = None, spend_24h: float | None = None, timezone: str | None = None,
+                    cost_usd: float | None = None) -> str:
+    """``cost_usd`` is the whole decision's cost (threads, synthesis, samples, rebuild); without
+    it the line shows the synthesis alone."""
     zone = _zone(timezone)
     name = (instrument.raw or {}).get("name_zh") or instrument.name
     summary = str(outcome.state.state.get("summary") or "").strip()
@@ -360,7 +363,7 @@ def render_briefing(*, instrument, as_of: datetime, outcome, context, bottom_up:
         "## 运行信息",
         "",
         f"- 模型 {', '.join(served)}，信号取 {len(outcome.samples)} 次采样的中位数；提示词版本 {outcome.prompt_version}",
-        f"- 本次 AI 费用 {outcome.cost_usd:.3f} 美元" + (f"；过去 24 小时合计 {spend_24h:.2f} 美元" if spend_24h is not None else ""),
+        f"- 本次 AI 费用 {outcome.cost_usd if cost_usd is None else cost_usd:.3f} 美元" + (f"；过去 24 小时合计 {spend_24h:.2f} 美元" if spend_24h is not None else ""),
         "",
     ]
     return "\n".join(lines)
@@ -391,13 +394,13 @@ def write_briefing(briefings_dir: Path, *, instrument, as_of: datetime, outcome,
                    bottom_up: dict | None = None, rebuild: dict | None = None, news=None,
                    events: Sequence[Event] = (), source_weights: dict | None = None,
                    now: Callable[[], datetime] = utc_now, timezone: str | None = None,
-                   copy_to: Sequence[str] = ()) -> Path:
+                   copy_to: Sequence[str] = (), cost_usd: float | None = None) -> Path:
     spend = research.spend(since=as_of - timedelta(days=1), run_label=run_label)
     text = render_briefing(
         instrument=instrument, as_of=as_of, outcome=outcome, context=context, bottom_up=bottom_up,
         rebuild=rebuild, events=events, source_weights=source_weights,
         links=_links(news, events) if news is not None else {},
-        spend_24h=sum(v.get("cost") or 0.0 for v in spend.values()), timezone=timezone,
+        spend_24h=sum(v.get("cost") or 0.0 for v in spend.values()), timezone=timezone, cost_usd=cost_usd,
     )
     folder = Path(briefings_dir) / instrument.code
     folder.mkdir(parents=True, exist_ok=True)

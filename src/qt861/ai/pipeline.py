@@ -52,6 +52,8 @@ TIME_NEEDED = {"rolling": (timedelta(minutes=20), timedelta(minutes=12)),
                "daily": (timedelta(minutes=30), timedelta(minutes=20))}
 #: Catch-up extraction runs before a live decision only this soon after its decision time.
 EXTRACT_BEFORE_DECISION = timedelta(minutes=10)
+#: Run labels whose spend counts against the live daily cap (see ``Pipeline._capped``).
+CAPPED_LABELS = ("live", "check")
 
 
 @dataclass(frozen=True)
@@ -204,13 +206,25 @@ class Pipeline:
         return self.extractor().run_pending(max_cost_usd=budget)
 
     def _spent_today(self) -> dict:
+        """Today's spend under the daily cap: the live run and its test decisions."""
         today = self._now().replace(hour=0, minute=0, second=0, microsecond=0)
-        return self.research.spend(since=today, run_label=self.run_label)
+        total: dict[str, dict] = {}
+        for label in sorted({self.run_label, *CAPPED_LABELS}) if self._capped else [self.run_label]:
+            for key, row in self.research.spend(since=today, run_label=label).items():
+                total.setdefault(key, {"cost": 0.0})["cost"] += row["cost"] or 0
+        return total
+
+    @property
+    def _capped(self) -> bool:
+        """Under ``ai.daily_budget_usd``: the live run, and the test decisions of `run --once`
+        and `ai cycle`, which extract the live backlog and are paid from the same account.
+        Replays have their own ``--budget``."""
+        return self.mode == "live" or self.run_label in CAPPED_LABELS
 
     def budget_left(self) -> float | None:
-        """USD left today under ``ai.daily_budget_usd`` (live runs only)."""
+        """USD left today under ``ai.daily_budget_usd``."""
         limit = self.settings.get("ai.daily_budget_usd")
-        if limit is None or self.mode != "live":
+        if limit is None or not self._capped:
             return None
         return float(limit) - sum(v["cost"] or 0 for v in self._spent_today().values())
 
@@ -218,7 +232,7 @@ class Pipeline:
         """Extraction may use ``ai.extract_budget_share`` of the daily budget, so that a
         burst of news never leaves the decisions without their model steps."""
         limit = self.settings.get("ai.daily_budget_usd")
-        if limit is None or self.mode != "live":
+        if limit is None or not self._capped:
             return None
         spent = self._spent_today()
         share = float(self.settings.get("ai.extract_budget_share", 0.3))
@@ -349,16 +363,22 @@ class Pipeline:
         for instrument in self.instruments:
             if not instrument.enabled:
                 continue
+            spent = self.llm.spent_usd if self.llm is not None else 0.0
             try:
-                results.append(self._cycle_one(instrument, kind, as_of))
+                result = self._cycle_one(instrument, kind, as_of, spent=spent)
             except Exception as exc:  # one instrument failing must not stop the others
                 logger.exception("%s %s cycle failed", instrument.code, kind)
-                results.append(CycleResult(instrument.code, kind, as_of, ok=False, error=f"{type(exc).__name__}: {exc}"))
+                result = CycleResult(instrument.code, kind, as_of, ok=False, error=f"{type(exc).__name__}: {exc}")
+            if self.llm is not None:
+                # Every billed call of the decision, also one that failed: a cut-off answer is paid.
+                result.cost_usd = self.llm.spent_usd - spent
+            results.append(result)
         if self.mode == "live":
             self.export()
         return results
 
-    def _cycle_one(self, instrument, kind: str, as_of: datetime) -> CycleResult:
+    def _cycle_one(self, instrument, kind: str, as_of: datetime, *, spent: float = 0.0) -> CycleResult:
+        """``spent`` is what the client had spent before this decision, for the briefing's cost line."""
         result = CycleResult(instrument.code, kind, as_of)
         if self.signals.has_run(instrument.code, kind, as_of, self.mode):
             result.skipped = True
@@ -405,7 +425,6 @@ class Pipeline:
         pending = self.clusterer.events_as_of(instrument.code, as_of - THREAD_LOOKBACK, as_of)
         try:
             outcome = keeper.update(as_of, instrument.code, pending, _market_line(market), self.source_weights)
-            result.cost_usd += outcome.cost_usd
             result.threads_changed = outcome.changed + outcome.opened
         except Exception as exc:
             result.warnings.append(f"thread update failed: {type(exc).__name__}: {exc}")
@@ -426,7 +445,6 @@ class Pipeline:
         synth = Synthesizer(self.research, self.llm, self.run_label, model=model, effort=effort,
                             samples=self.models.samples, now=self._now)
         outcome = synth.run(context)
-        result.cost_usd += outcome.cost_usd
         result.signals = outcome.signals
         try:
             run_id = self._write_top_down(instrument, kind, as_of, outcome, attention, max_seen)
@@ -443,7 +461,6 @@ class Pipeline:
         if as_of.weekday() == int(self.settings.get("ai.rebuild_weekday", 6)):
             try:
                 rebuild = synth.rebuild(context, outcome.state.state)
-                result.cost_usd += rebuild.get("cost_usd", 0.0)
             except LLMError as exc:
                 result.warnings.append(f"weekly rebuild failed: {exc}")
                 logger.warning("weekly rebuild failed: %s", exc)
@@ -457,6 +474,7 @@ class Pipeline:
                 source_weights=self.source_weights, now=self._now,
                 timezone=self.settings.get("briefing.timezone"),
                 copy_to=self.settings.get("briefing.copy_to") or (),
+                cost_usd=self.llm.spent_usd - spent,  # the same figure as the cycle line
             )
         return result
 

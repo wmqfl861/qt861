@@ -27,7 +27,7 @@ from datetime import datetime
 
 from ..clock import to_iso, utc_now
 from ..store.research_db import ResearchStore, StateVersion
-from .llm import LLMClient, LLMError, LLMRequest, clamp
+from .llm import LLMClient, LLMError, LLMRequest, answer_tokens, clamp
 from .prompts import load_prompt
 from .schemas import REGIMES, STATE_SECTIONS, rebuild_schema, synth_schema
 
@@ -167,7 +167,8 @@ class Synthesizer:
             "input_json": context_json,
         }
         try:
-            main = self.llm.call(self._request(context_json, TASK_UPDATE, f"synth_{ctx.kind}", 32_000))
+            main = self.llm.call(self._request(context_json, TASK_UPDATE, f"synth_{ctx.kind}",
+                                               answer_tokens(self.model, self.effort)))
         except LLMError as exc:
             self.research.save_synth_run({**record, "created_at": to_iso(self._now()), "status": "failed",
                                           "error": str(exc)[:2000], "signal_run_id": None, "output_json": None})
@@ -178,7 +179,7 @@ class Synthesizer:
             def sample(_):
                 try:
                     return self.llm.call(self._request(context_json, TASK_SIGNALS, f"synth_{ctx.kind}_sample",
-                                                       32_000))
+                                                       answer_tokens(self.model, self.effort)))
                 except LLMError as exc:
                     logger.warning("extra synthesis sample failed: %s", exc)
                     return None
@@ -233,7 +234,7 @@ class Synthesizer:
         request = LLMRequest(
             purpose="rebuild", model=self.model, prompt_version=prompt.version, system=prompt.text,
             user=json.dumps(payload, ensure_ascii=False, indent=1), schema=rebuild_schema(),
-            effort=self.effort, max_tokens=32_000,
+            effort=self.effort, max_tokens=answer_tokens(self.model, self.effort),
         )
         result = self.llm.call(request)
         data = result.data or {}
