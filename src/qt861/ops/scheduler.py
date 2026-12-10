@@ -189,6 +189,9 @@ class Plan:
     imports: bool = True
     ai: bool = True
     model: bool = True
+    #: Decisions are test decisions (``run --once``): run label ``check``, signals in
+    #: ``<data>/check``, never the live table.
+    check: bool = False
     jobs: list[Job] = field(default_factory=list)
 
 
@@ -222,20 +225,18 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
 
     if plan.imports:
         def calendar(_due: datetime) -> str:
-            from ..macro.calendar import merge_exports
+            from ..macro.calendar import import_folder
             from ..market.broker import ServerClock
 
             folder = ctx.paths.imports / "calendar"
-            files = sorted(folder.glob("*.csv")) if folder.is_dir() else []
-            if not files:
+            if not folder.is_dir() or not any(folder.glob("*.csv")):
                 return "no calendar files"
-            changed = merge_exports(ctx.paths.macro, files, imported_at=utc_now(), live=True,
-                                    clock=ServerClock(get("broker.server_tz", "ny_close")))
-            done = folder / "imported"
-            done.mkdir(exist_ok=True)
-            for path in files:
-                path.replace(done / path.name)
-            return f"{len(files)} file(s), {changed} row(s) added or changed"
+            report = import_folder(folder, ctx.paths.macro, ServerClock(get("broker.server_tz", "ny_close")),
+                                   market_dir=ctx.paths.market, broker_folder=ctx.paths.imports / "broker",
+                                   broker=get("broker.name", "mt5"), live=True, archive=True)
+            if report.failed and not report.files:
+                raise RuntimeError(report.describe()[:500])
+            return report.describe()
 
         def broker(_due: datetime) -> str:
             from ..market.broker import ServerClock, import_folder
@@ -295,7 +296,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
 
         def decide(kind: str):
             def run(due: datetime) -> str:
-                with live_pipeline(ctx, use_model=plan.model) as pipeline:
+                with live_pipeline(ctx, use_model=plan.model, check=plan.check) as pipeline:
                     results = pipeline.cycle(kind, due, extract=plan.model)
                 failed = [r for r in results if not r.ok]
                 text = "; ".join(r.describe() for r in results)
@@ -330,9 +331,12 @@ def run_all(ctx, plan: Plan, *, stop: threading.Event | None = None, status_path
     """Start every lane and wait until stopped (Ctrl+C). ``once`` runs each job one time."""
     stop = stop or threading.Event()
     status = StatusFile(status_path)
+    if once:
+        # Decisions taken at the current minute are tests: they must never become live rows.
+        plan.check = True
     jobs = build_jobs(ctx, plan)
     if once:
-        # Every job one time, now; decisions are taken at the current minute.
+        # Every job one time, now.
         failures = 0
         for job in jobs:
             lane = Lane(job.lane, [job], stop, status)

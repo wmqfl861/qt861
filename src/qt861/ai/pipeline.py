@@ -150,6 +150,7 @@ class Pipeline:
         item_filter: Callable[[ItemVersion, datetime], bool] | None = None,
         backfill_delay: timedelta | None = None,
         briefings_dir: Path | None = None,
+        briefing: bool | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self.paths = paths
@@ -169,6 +170,8 @@ class Pipeline:
         self.backfill_delay = backfill_delay or timedelta(
             minutes=float(settings.get("ai.backfill_delay_minutes", 15)))
         self.briefings_dir = briefings_dir or paths.briefings
+        #: Daily runs write the Chinese briefing (default: live runs only).
+        self.write_briefings = (mode == "live") if briefing is None else briefing
         self._now = now
         self.source_weights = dict(settings.get("ai.source_weights", {}) or {})
         self.half_lives = dict(settings.get("ai.decay_half_life_hours", {}) or {})
@@ -439,7 +442,7 @@ class Pipeline:
             except LLMError as exc:
                 result.warnings.append(f"weekly rebuild failed: {exc}")
                 logger.warning("weekly rebuild failed: %s", exc)
-        if self.mode == "live":
+        if self.write_briefings:
             from .briefing import write_briefing
 
             result.briefing = write_briefing(

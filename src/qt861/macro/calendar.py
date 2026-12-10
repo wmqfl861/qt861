@@ -4,6 +4,10 @@ The local agent reads ``CalendarValueHistory`` on the MT5 machine and writes CSV
 ``<data>/imports/calendar/``. The column contract is in ``docs/broker-export.md``. This
 module merges those files into one Parquet table keyed by ``value_id``.
 
+Server time: a file that carries ``time_server`` is converted with ``broker.server_tz``
+and the rule is checked against the agent's server-time measurements near the file's
+dates, as for broker bars; a file that disagrees is set aside, never imported an hour off.
+
 Time discipline for replays:
 
 * the *schedule* of an event (name, time, importance, forecast) counts as known from the
@@ -15,12 +19,13 @@ Time discipline for replays:
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
-from ..clock import UTC, from_iso, to_iso
+from ..clock import UTC, from_iso, to_iso, utc_now
 
 REQUIRED = ("value_id", "event_name")
 COLUMNS = (
@@ -58,6 +63,9 @@ def read_export(path: str | os.PathLike, clock=None) -> pd.DataFrame:
         server = pd.to_datetime(frame["time_server"].str.replace(".", "-", regex=False), format="mixed")
         frame["time_utc"] = clock.to_utc(server).map(lambda t: "" if pd.isna(t) else t.isoformat())
         frame = frame[frame["time_utc"] != ""]
+        converted = True
+    else:
+        converted = False
     for column in COLUMNS:
         if column not in frame.columns:
             frame[column] = ""
@@ -68,6 +76,8 @@ def read_export(path: str | os.PathLike, clock=None) -> pd.DataFrame:
             frame[column] = pd.to_numeric(frame[column].replace("", None), errors="coerce")
     frame["time_utc"] = frame["time_utc"].map(lambda value: to_iso(from_iso(_with_zone(value))))
     frame["value_id"] = frame["value_id"].astype(str).str.strip()
+    #: True when the times came from the server clock (they must be checked).
+    frame.attrs["converted"] = converted
     return frame
 
 
@@ -97,9 +107,14 @@ def merge_exports(
     history exported after the fact passes ``live=False`` so its schedule visibility is
     estimated with :data:`SCHEDULE_LEAD` instead of the import time.
     """
+    return merge_frames(macro_dir, [read_export(path, clock) for path in files], imported_at=imported_at, live=live)
+
+
+def merge_frames(macro_dir: Path, frames: list[pd.DataFrame], *, imported_at: datetime, live: bool = True) -> int:
+    """Merge already read exports (see :func:`merge_exports`)."""
     target = calendar_path(macro_dir)
     current = pd.read_parquet(target) if target.is_file() else None
-    incoming = pd.concat([read_export(path, clock) for path in files], ignore_index=True)
+    incoming = pd.concat(frames, ignore_index=True)
     incoming = incoming.drop_duplicates("value_id", keep="last")
     stamp = to_iso(imported_at)
     incoming["first_imported_at"] = stamp if live else ""
@@ -125,6 +140,77 @@ def merge_exports(
     merged.sort_values("time_utc").to_parquet(tmp, index=False)
     os.replace(tmp, target)
     return changed
+
+
+@dataclass
+class CalendarImport:
+    files: int = 0
+    changed: int = 0
+    checks: int = 0
+    #: ``(file name, error)`` of files moved to ``imported/failed/`` instead.
+    failed: list = field(default_factory=list)
+
+    def describe(self) -> str:
+        text = f"{self.files} file(s), {self.changed} row(s) added or changed"
+        if self.checks:
+            text += f"; server time checked against {self.checks} measurement(s)"
+        if self.failed:
+            text += f"; {len(self.failed)} file(s) failed: " + "; ".join(f"{n}: {e}" for n, e in self.failed)
+        return text
+
+
+def import_folder(folder: Path, macro_dir: Path, clock, *, market_dir: Path, broker_folder: Path | None = None,
+                  broker: str = "mt5", live: bool = True, archive: bool = True,
+                  now: datetime | None = None) -> CalendarImport:
+    """Import every CSV in the drop folder, one file at a time.
+
+    Files with server times are checked against the agent's server-time measurements
+    (``broker_folder``'s ``server_time.csv`` and the stored history). A file that fails,
+    for that or any other reason, moves to ``imported/failed/<stamp>/`` with an
+    ``.error.txt`` next to it and the others are imported; done files move to
+    ``imported/<stamp>/``.
+    """
+    from ..market.broker import load_measurements, relevant_measurements, verify_clock
+
+    folder = Path(folder)
+    now = now or utc_now()
+    report = CalendarImport()
+    files = sorted(folder.glob("*.csv"))
+    if not files:
+        return report
+    measurements = load_measurements(broker_folder, market_dir, broker)
+    good: list[tuple[Path, pd.DataFrame]] = []
+    bad: list[Path] = []
+    for path in files:
+        try:
+            frame = read_export(path, clock)
+            if frame.attrs.get("converted") and not frame.empty:
+                times = pd.to_datetime(frame["time_utc"], utc=True)
+                relevant = relevant_measurements(measurements, start=times.min(), end=times.max(), now=now)
+                if relevant is None or relevant.empty:
+                    raise ValueError("times are in server time, but there is no server-time measurement to "
+                                     "check broker.server_tz against (the agent writes imports/broker/server_time.csv)")
+                report.checks += len(verify_clock(clock, relevant))
+            good.append((path, frame))
+        except Exception as exc:
+            report.failed.append((path.name, f"{type(exc).__name__}: {exc}"[:300]))
+            bad.append(path)
+    if good:
+        report.changed = merge_frames(macro_dir, [frame for _, frame in good], imported_at=now, live=live)
+        report.files = len(good)
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    if archive and good:
+        target = folder / "imported" / stamp
+        target.mkdir(parents=True, exist_ok=True)
+        for path, _ in good:
+            path.replace(target / path.name)
+    if archive and bad:
+        target = folder / "imported" / "failed" / stamp
+        target.mkdir(parents=True, exist_ok=True)
+        for path, (_, error) in zip(bad, report.failed, strict=True):
+            path.replace(target / path.name)
+            (target / (path.name + ".error.txt")).write_text(error + "\n", encoding="utf-8")
+    return report
 
 
 def load_calendar(macro_dir: Path) -> pd.DataFrame:

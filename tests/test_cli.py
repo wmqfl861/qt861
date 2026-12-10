@@ -20,6 +20,12 @@ def test_parse_time_forms():
     assert cli.parse_time("2026-12-09 10:30") == ts("2026-12-09 10:30")
     assert cli.parse_time("2026-12-09T12:30:00+02:00") == ts("2026-12-09 10:30")
     assert cli.parse_time("2026-12-09T10:30:00Z") == ts("2026-12-09 10:30")
+    # A negative offset is converted, not relabelled as UTC; "T" without seconds works.
+    assert cli.parse_time("2026-12-09T05:30:00-05:00") == ts("2026-12-09 10:30")
+    assert cli.parse_time("2026-03-10T09:00") == ts("2026-03-10 09:00")
+    assert cli.parse_time("2026-12-09 10:30:15").second == 15
+    with pytest.raises(ValueError, match="cannot read"):
+        cli.parse_time("next tuesday")
 
 
 def test_init_doctor_and_empty_status(tmp_path, capsys):

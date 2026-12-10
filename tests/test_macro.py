@@ -120,3 +120,47 @@ def test_calendar_accepts_server_time_with_a_clock(tmp_path):
     calendar = load_calendar(tmp_path)
     assert calendar["time_utc"].tolist() == ["2026-01-09T13:30:00.000Z"]
     assert calendar["importance"].tolist() == [3.0]
+
+
+def test_calendar_import_checks_the_server_clock_file_by_file(tmp_path):
+    """L10: server times are checked like broker bars; one bad file never blocks the rest."""
+    from qt861.macro.calendar import import_folder, load_calendar
+    from qt861.market.broker import ServerClock
+
+    drop, broker_drop, market = tmp_path / "cal", tmp_path / "broker", tmp_path / "market"
+    drop.mkdir()
+    broker_drop.mkdir()
+    # The broker really follows the European switch: on 2026-03-16 (US already on summer
+    # time, Europe not yet) its server runs at UTC+2, while ny_close says UTC+3.
+    measured = ts("2026-03-16 12:00")
+    (broker_drop / "server_time.csv").write_text(
+        "measured_at_utc,server_epoch,symbol\n"
+        f"{measured.isoformat()},{int(measured.timestamp()) + 2 * 3600 + 3},BTCUSD\n")
+    (drop / "a_cpi.csv").write_text("value_id,event_name,currency,importance,time_server,actual\n"
+                                    "1,CPI m/m,USD,high,2026.03.17 14:30,0.4\n")  # really 12:30 UTC
+    (drop / "b_utc.csv").write_text("value_id,event_name,currency,importance,time_utc\n"
+                                    "2,FOMC,USD,high,2026-03-18T18:00:00Z\n")
+    (drop / "c_broken.csv").write_text("when,what\nx,y\n")
+    report = import_folder(drop, tmp_path / "macro", ServerClock("ny_close"), market_dir=market,
+                           broker_folder=broker_drop, now=ts("2026-03-16 12:30"))
+    assert report.files == 1 and sorted(n for n, _ in report.failed) == ["a_cpi.csv", "c_broken.csv"]
+    assert "UTC+02:00" in dict(report.failed)["a_cpi.csv"]
+    assert load_calendar(tmp_path / "macro")["value_id"].tolist() == ["2"]
+    failed = sorted(p.name for p in (drop / "imported" / "failed").glob("*/*"))
+    assert failed == ["a_cpi.csv", "a_cpi.csv.error.txt", "c_broken.csv", "c_broken.csv.error.txt"]
+    assert [p.name for p in (drop / "imported").glob("2026*/*")] == ["b_utc.csv"]
+
+    # With the right rule the same file goes in, at the right UTC time.
+    (drop / "a_cpi.csv").write_text("value_id,event_name,currency,importance,time_server,actual\n"
+                                    "1,CPI m/m,USD,high,2026.03.17 14:30,0.4\n")
+    report = import_folder(drop, tmp_path / "macro", ServerClock("Europe/Athens"), market_dir=market,
+                           broker_folder=broker_drop, now=ts("2026-03-16 12:31"))
+    assert report.failed == [] and report.checks == 1
+    calendar = load_calendar(tmp_path / "macro")
+    assert calendar.set_index("value_id").loc["1", "time_utc"] == "2026-03-17T12:30:00.000Z"
+
+    # Server times with no measurement to check them against are refused.
+    (drop / "d.csv").write_text("value_id,event_name,currency,time_server\n3,PPI,USD,2026.03.19 14:30\n")
+    report = import_folder(drop, tmp_path / "macro", ServerClock("Europe/Athens"), market_dir=tmp_path / "none",
+                           broker_folder=None, now=ts("2026-03-16 12:32"))
+    assert report.failed and "no server-time measurement" in report.failed[0][1]

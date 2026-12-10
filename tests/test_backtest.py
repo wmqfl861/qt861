@@ -366,8 +366,12 @@ def test_run_once_and_status_commands(tmp_path, capsys):
     assert cli.main([*data, "status"]) == 0
     out = capsys.readouterr().out
     assert "rolling" in out and "ok" in out
+    # The installation check never writes live rows (L1): its decisions are tests.
     with SignalStore(tmp_path / "data" / "signals" / "signals.db") as store:
-        assert {r.kind for r in store.rows(mode="live")} == {"bottom_up"}
+        assert store.rows() == []
+    with SignalStore(tmp_path / "data" / "check" / "signals.db") as store:
+        assert {r.kind for r in store.rows()} == {"bottom_up"}
+    assert not (tmp_path / "data" / "signals" / "signal_table.csv").exists()
     assert cli.main([*data, "backtest", "list"]) == 0
     assert "no replays yet" in capsys.readouterr().out
     # A replay dry run prints the estimate and spends nothing; an early start with the
@@ -411,3 +415,26 @@ def test_backup_copies_databases_and_keeps_recent_days(tmp_path, capsys):
         backup(paths, data / "backup")
     assert cli.main(["--data", str(data), "backup", "--to", str(tmp_path / "other")]) == 0
     assert "backup written to" in capsys.readouterr().out
+
+
+def test_only_one_scheduler_per_data_directory(tmp_path):
+    import subprocess
+    import sys
+
+    from qt861.ops.lock import AlreadyRunning, lock_path, single_instance
+
+    path = lock_path(tmp_path)
+    with single_instance(path):
+        # A second process on the same data directory is refused (the lock is the OS's).
+        code = ("import sys; from qt861.ops.lock import single_instance, AlreadyRunning\n"
+                f"try:\n    with single_instance({str(path)!r}): sys.exit(0)\n"
+                "except AlreadyRunning as e:\n    print(e); sys.exit(3)")
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert done.returncode == 3 and "already running" in done.stdout
+        with pytest.raises(SystemExit, match="already running"):
+            cli.main(["--data", str(tmp_path), "run", "--once", "--no-news", "--no-market", "--no-imports",
+                      "--no-model"])
+    with single_instance(path):  # released when the holder ends
+        pass
+    with pytest.raises(AlreadyRunning), single_instance(path), single_instance(path):
+        pass

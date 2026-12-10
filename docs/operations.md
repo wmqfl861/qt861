@@ -107,12 +107,22 @@ qt861 run --once --no-model
 qt861 status
 ```
 
-再试一次真正的模型研判（花费约 1 美元）：
+`run --once` 里的研判是**测试研判**：它们写在 `数据目录\check\` 下单独的信号库里（运行标签 `check`），不进实盘信号表，也不导出给 EA。实盘信号表只追加、删不掉；实盘行只来自调度器和下面的 `ai cycle --live`，两者都只在排定的研判时刻做研判，所以任何检查都不会留下非整点的实盘行。
+
+再试一次真正的模型研判（花费约 1 美元），同样是测试研判：
 
 ```powershell
 qt861 ai cycle --kind rolling
-qt861 signals show
+qt861 signals show --check
 ```
+
+确实需要手动补一次实盘研判时（例如调度器停了，刚错过一个整点），加 `--live`：它只做最近一个整点时刻的研判，并且只在该时刻之后 50 分钟内可以运行，已经写过的不会重写。
+
+```powershell
+qt861 ai cycle --kind rolling --live
+```
+
+`数据目录\check\` 可以随时删除。
 
 然后注册开机自动运行的计划任务（在「以管理员身份运行」的 PowerShell 里）：
 
@@ -206,6 +216,8 @@ git pull
 qt861 run --once --no-model
 Start-ScheduledTask -TaskName qt861
 ```
+
+`run --once` 的研判是测试研判（见第 5 节），不会写进实盘信号表。
 
 数据库带版本号，新代码和旧数据库不匹配时会直接报错，不会悄悄写坏数据。
 

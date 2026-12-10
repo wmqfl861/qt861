@@ -8,12 +8,17 @@ from ..clock import utc_now
 
 
 def cmd_run(ctx) -> int:
+    from .lock import AlreadyRunning, lock_path, single_instance
     from .scheduler import Plan, run_all
 
     args = ctx.args
     plan = Plan(news=not args.no_news, market=not args.no_market, imports=not args.no_imports,
                 ai=not args.no_ai, model=not args.no_model)
-    return run_all(ctx, plan, status_path=ctx.paths.root / "status" / "run.json", once=args.once)
+    try:
+        with single_instance(lock_path(ctx.paths.root)):
+            return run_all(ctx, plan, status_path=ctx.paths.root / "status" / "run.json", once=args.once)
+    except AlreadyRunning as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def cmd_status(ctx) -> int:

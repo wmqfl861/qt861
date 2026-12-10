@@ -507,12 +507,20 @@ def test_ai_commands_without_a_model(tmp_path, capsys):
     assert "no state yet" in capsys.readouterr().out
     assert cli.main([*data, "ai", "spend"]) == 0
     assert cli.main([*data, "ai", "brief"]) == 1
-    # A code-only cycle works with an empty archive and no market data.
+    # A code-only cycle works with an empty archive and no market data. Without --live it
+    # is a test decision: its rows go to data/check, never to the frozen live table (L1).
     assert cli.main([*data, "ai", "cycle", "--no-model"]) == 0
     out = capsys.readouterr().out
-    assert "BTC rolling" in out and "bias -" in out
+    assert "BTC rolling" in out and "bias -" in out and "live signal table was not touched" in out
     assert cli.main([*data, "signals", "show"]) == 0
+    assert "bottom_up" not in capsys.readouterr().out
+    assert cli.main([*data, "signals", "show", "--check"]) == 0
     assert "bottom_up" in capsys.readouterr().out
+    with SignalStore(tmp_path / "data" / "signals" / "signals.db") as store:
+        assert store.rows() == []
+    # --live only writes the latest scheduled decision, never an arbitrary minute.
+    with pytest.raises(SystemExit, match="latest scheduled"):
+        cli.main([*data, "ai", "cycle", "--no-model", "--live", "--at", "2026-12-09 10:07"])
     # A history window is a dry run with a cost estimate unless --yes is given (no API key needed).
     assert cli.main([*data, "ai", "extract", "--start", "2026-12-01", "--end", "2026-12-02"]) == 0
     assert "0 to extract" in capsys.readouterr().out
@@ -855,3 +863,13 @@ def test_look_ahead_check_is_not_clipped(tmp_path, news, instruments):
     with pytest.raises(ValueError, match="look-ahead"):
         pipeline._write_bottom_up(pipeline.instruments[0], ts("2026-12-05 20:00"), values, None,
                                   ts("2026-12-05 20:01"))
+
+
+def test_latest_slot_follows_the_schedule():
+    from qt861.ai.cli import latest_slot
+
+    settings = load_settings(REPO_ROOT / "config")
+    assert latest_slot("rolling", settings, ts("2026-12-09 10:07")) == ts("2026-12-09 08:00")
+    assert latest_slot("rolling", settings, ts("2026-12-09 08:00")) == ts("2026-12-09 08:00")
+    assert latest_slot("daily", settings, ts("2026-12-09 00:05")) == ts("2026-12-08 00:10")
+    assert latest_slot("daily", settings, ts("2026-12-09 00:30")) == ts("2026-12-09 00:10")

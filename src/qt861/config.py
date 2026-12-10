@@ -92,6 +92,12 @@ class Paths:
         """Downloaded raw files (zip archives); safe to delete."""
         return self.root / "cache"
 
+    @property
+    def check(self) -> Path:
+        """Test decisions (``run --once``, ``ai cycle`` without ``--live``): their own
+        signal database and briefings, never the live signal table; safe to delete."""
+        return self.root / "check"
+
 
 def resolve_paths(data_dir: str | os.PathLike | None = None) -> Paths:
     """Data directory: the argument, else ``QT861_DATA_DIR``, else ``./data``."""

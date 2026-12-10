@@ -7,7 +7,9 @@
 | `<数据目录>/imports/calendar/` | 经济日历 | `qt861 macro calendar`（定时运行时每 10 分钟自动执行） |
 | `<数据目录>/imports/broker/` | 经纪商 K 线、tick、品种规格、服务器时间 | `qt861 market import-broker`，之后 `qt861 market calibrate` |
 
-文件统一用 UTF-8、逗号分隔、首行是列名。导入成功的文件会移到同目录的 `imported/<时间戳>/` 下（`server_time.csv` 除外，它留在原处继续追加）。
+文件统一用 UTF-8、逗号分隔、首行是列名。导入成功的文件会移到同目录的 `imported/<时间戳>/` 下（`server_time.csv` 除外，它留在原处继续追加）。导入失败的文件逐个隔离到 `imported/failed/<时间戳>/`，旁边的 `<文件名>.error.txt` 写明原因，其余文件照常导入；改好之后把它放回投放文件夹即可重新导入。
+
+agent 写文件时请先用临时文件名（例如 `.tmp` 结尾，研究侧不认这种文件），写完再改成正式文件名，避免研究侧读到写了一半的文件。研究侧也会丢弃缺列、价格为空或时间明显不合理的行（例如写了一半变成 1970 年的时间）。
 
 ## 1. 服务器时间（最重要）
 
@@ -19,7 +21,7 @@ MT5 返回的 K 线、tick、日历时间都是**经纪商服务器时间**，�
    - `ny_close`：纽约时间加 7 小时，即冬令 UTC+2、夏令 UTC+3，跟美国夏令时同步切换。大多数 MT5 经纪商是这种；
    - 固定偏移，例如 `+02:00`；
    - 时区名，例如 `Europe/Athens`（按欧洲夏令时切换，和美国的切换日期差两三周）。
-2. 本地 agent 每小时往 `imports/broker/server_time.csv` 追加一行实测值，研究侧每次导入都会拿它和规则对照，**不一致就拒绝导入**，因为差一小时会让所有 K 线错位。
+2. 本地 agent 每小时往 `imports/broker/server_time.csv` 追加一行实测值，研究侧每次导入都会拿它和规则对照，**不一致就拒绝导入**，因为差一小时会让所有 K 线错位。对照只用和这份文件时段相关的测量（文件时段前后 2 天内的，以及最近 7 天的），所以很久以前一条异常的测量不会挡住其他月份的导入；规则切换前后 48 小时内的测量允许落在切换前或切换后的偏移上。经济日历里用 `time_server` 的文件也按同样的方法核对。
 
 `server_time.csv` 的列：
 
@@ -88,7 +90,7 @@ tick 文件很大，请按月分文件导出。至少覆盖最近 1 个月，最
 | --- | --- | --- |
 | `value_id` | 是 | `MqlCalendarValue.id`，研究侧按它去重和更新 |
 | `event_name` | 是 | `MqlCalendarEvent.name` |
-| `time_utc` 或 `time_server` | 二选一 | 发布时间。MT5 日历用的是服务器时间：可以由 agent 换成 UTC 后写 `time_utc`，也可以把原始值写进 `time_server`，由研究侧用第 1 节的规则换算 |
+| `time_utc` 或 `time_server` | 二选一 | 发布时间。MT5 日历用的是服务器时间：可以由 agent 换成 UTC 后写 `time_utc`，也可以把原始值写进 `time_server`，由研究侧用第 1 节的规则换算，并和 `server_time.csv` 的实测值核对（没有可核对的实测值时拒绝导入） |
 | `event_id`、`event_code` | 否 | 事件编号和代码 |
 | `country_code`、`currency` | 否 | 例如 `US`、`USD`。比特币目前只关注 `USD` |
 | `importance` | 否 | 0 至 3，或 `none`、`low`、`moderate`、`high` |

@@ -1,6 +1,10 @@
 """``qt861 ai ...``: extraction, one pipeline cycle, and views of what the AI keeps.
 
 Every command reads the live run (run label ``live``) unless ``--label`` names a replay.
+
+``ai cycle`` is a test decision unless ``--live`` is given: it runs under the run label
+``check`` and writes its signals to ``<data>/check/signals.db``, so trying the pipeline
+never adds rows to the frozen live table or to the CSV the EA reads.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from datetime import datetime, timedelta
 from ..clock import to_iso, utc_now
 
 LIVE = "live"
+CHECK = "check"
 
 
 def make_client(research, settings, *, run_label: str, live: bool, transport=None, budget_usd=None):
@@ -27,23 +32,42 @@ def make_client(research, settings, *, run_label: str, live: bool, transport=Non
 
 
 @contextmanager
-def live_pipeline(ctx, *, use_model: bool = True, transport=None) -> Iterator:
+def live_pipeline(ctx, *, use_model: bool = True, transport=None, check: bool = False) -> Iterator:
+    """The live pipeline; with ``check`` a test copy of it (run label ``check``, its own
+    signal database and briefing folder under ``<data>/check``, nothing exported)."""
     from ..store.research_db import ResearchStore
+    from ..store.signals import SignalStore
     from .pipeline import ModelPlan, Pipeline
 
     settings = ctx.settings
     news = ctx.news_store()
     research = ResearchStore(ctx.paths.research_db)
-    signals = ctx.signal_store()
+    signals = SignalStore(ctx.paths.check / "signals.db") if check else ctx.signal_store()
+    label = CHECK if check else LIVE
     try:
-        llm = make_client(research, settings, run_label=LIVE, live=True, transport=transport) if use_model else None
+        llm = make_client(research, settings, run_label=label, live=True, transport=transport) if use_model else None
         yield Pipeline(paths=ctx.paths, settings=settings, instruments=list(ctx.instruments().values()),
-                       news=news, research=research, signals=signals, llm=llm, run_label=LIVE, mode="live",
-                       models=ModelPlan.live(settings), seed_threads=True)
+                       news=news, research=research, signals=signals, llm=llm, run_label=label,
+                       mode="replay" if check else "live", models=ModelPlan.live(settings), seed_threads=True,
+                       briefings_dir=ctx.paths.check / "briefings" if check else None, briefing=True)
     finally:
         news.close()
         research.close()
         signals.close()
+
+
+def latest_slot(kind: str, settings, now: datetime) -> datetime:
+    """The newest scheduled decision time of ``kind`` at or before ``now``."""
+    from datetime import time
+
+    from ..ops.scheduler import next_aligned
+
+    if kind == "daily":
+        at = time.fromisoformat(str(settings.get("schedule.daily_at_utc", "00:10")))
+        every, offset = timedelta(days=1), timedelta(hours=at.hour, minutes=at.minute)
+    else:
+        every, offset = timedelta(hours=float(settings.get("schedule.rolling_every_hours", 4))), timedelta(0)
+    return next_aligned(now - every, every, offset)
 
 
 def _research(ctx):
@@ -104,14 +128,41 @@ def cmd_extract(ctx) -> int:
 
 
 def cmd_cycle(ctx) -> int:
+    from ..ops.scheduler import CATCH_UP
+
     args = ctx.args
-    as_of = _at(ctx).replace(second=0, microsecond=0)
-    with live_pipeline(ctx, use_model=not args.no_model) as pipeline:
-        results = pipeline.cycle(args.kind, as_of, extract=not args.no_extract)
+    if args.live:
+        # A live row only at a scheduled decision time, while it can still be written.
+        now = utc_now()
+        as_of = latest_slot(args.kind, ctx.settings, now)
+        if args.at and _at(ctx) != as_of:
+            raise SystemExit(f"--live runs the latest scheduled {args.kind} decision ({to_iso(as_of)}); "
+                             "drop --at, or leave out --live for a test decision")
+        if now - as_of > CATCH_UP:
+            raise SystemExit(f"the latest {args.kind} decision time {to_iso(as_of)} is {now - as_of} ago: too late "
+                             "for a live row. Leave out --live for a test decision.")
+    else:
+        as_of = _at(ctx).replace(second=0, microsecond=0)
+    if args.live:
+        from ..ops.lock import AlreadyRunning, lock_path, single_instance
+
+        try:
+            # The scheduler takes the scheduled decisions itself: never both at once.
+            with single_instance(lock_path(ctx.paths.root), what="qt861 run (or another ai cycle --live)"), \
+                    live_pipeline(ctx, use_model=not args.no_model) as pipeline:
+                results = pipeline.cycle(args.kind, as_of, extract=not args.no_extract)
+        except AlreadyRunning as exc:
+            raise SystemExit(str(exc)) from None
+    else:
+        with live_pipeline(ctx, use_model=not args.no_model, check=True) as pipeline:
+            results = pipeline.cycle(args.kind, as_of, extract=not args.no_extract)
     for result in results:
         print(result.describe())
         if result.briefing:
             print(f"  briefing: {result.briefing}")
+    if not args.live:
+        print(f"test decision: signals in {ctx.paths.check / 'signals.db'} (qt861 signals show --check); "
+              "the live signal table was not touched")
     return 0 if all(r.ok for r in results) else 1
 
 
@@ -223,9 +274,11 @@ def register(groups) -> None:
     p.add_argument("--poll-seconds", type=float, default=60)
     p.add_argument("--yes", action="store_true")
     p.set_defaults(func=cmd_extract)
-    p = ai.add_parser("cycle", help="run one live decision now: threads, synthesis, signals")
+    p = ai.add_parser("cycle", help="run one decision now (a test unless --live): threads, synthesis, signals")
     p.add_argument("--kind", choices=("rolling", "daily"), default="rolling")
-    p.add_argument("--at", help="decision time, within the last hour (default: now)")
+    p.add_argument("--at", help="decision time of a test decision (default: now)")
+    p.add_argument("--live", action="store_true",
+                   help="write the live row of the latest scheduled decision time (within 50 minutes of it)")
     p.add_argument("--no-extract", action="store_true")
     p.add_argument("--no-model", action="store_true", help="only the code signal (bottom-up)")
     p.set_defaults(func=cmd_cycle)

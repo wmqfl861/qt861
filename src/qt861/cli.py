@@ -71,17 +71,23 @@ class Context:
 
 
 def parse_time(value: str) -> datetime:
-    """``YYYY-MM-DD``, ``YYYY-MM-DD HH:MM`` or full ISO (UTC unless an offset is given)."""
-    from .clock import from_iso
+    """``YYYY-MM-DD``, ``YYYY-MM-DD HH:MM[:SS]`` (a ``T`` works too) or full ISO.
 
+    UTC unless an offset is given; a time with an offset (``Z``, ``+08:00``, ``-05:00``)
+    is converted to UTC, never relabelled.
+    """
     text = value.strip()
     if len(text) == 10:
         return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
-    if len(text) == 16:
-        return datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
-    if text.endswith(("Z", "z")) or "+" in text[10:]:
-        return from_iso(text)
-    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text.replace(" ", "T", 1))
+    except ValueError:
+        raise ValueError(f"cannot read the time {value!r}: use YYYY-MM-DD or YYYY-MM-DD HH:MM (UTC)") from None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 # ------------------------------------------------------------------ init/doctor
@@ -335,25 +341,19 @@ def cmd_macro_cftc(ctx: Context) -> int:
 
 
 def cmd_macro_calendar(ctx: Context) -> int:
-    from .macro.calendar import merge_exports
-
-    folder = Path(ctx.args.folder) if ctx.args.folder else ctx.paths.imports / "calendar"
-    files = sorted(folder.glob("*.csv"))
-    if not files:
-        print(f"no CSV files in {folder}")
-        return 0
+    from .macro.calendar import import_folder
     from .market.broker import ServerClock
 
+    folder = Path(ctx.args.folder) if ctx.args.folder else ctx.paths.imports / "calendar"
+    if not any(folder.glob("*.csv")):
+        print(f"no CSV files in {folder}")
+        return 0
     clock = ServerClock(ctx.settings.get("broker.server_tz", "ny_close"))
-    changed = merge_exports(ctx.paths.macro, files, imported_at=utc_now(), live=not ctx.args.history,
-                            clock=clock)
-    print(f"{len(files)} file(s), {changed} row(s) added or changed")
-    if ctx.args.archive:
-        done = folder / "imported"
-        done.mkdir(exist_ok=True)
-        for path in files:
-            path.replace(done / path.name)
-    return 0
+    report = import_folder(folder, ctx.paths.macro, clock, market_dir=ctx.paths.market,
+                           broker_folder=ctx.paths.imports / "broker", broker=ctx.settings.get("broker.name", "mt5"),
+                           live=not ctx.args.history, archive=ctx.args.archive)
+    print(report.describe())
+    return 1 if report.failed else 0
 
 
 # --------------------------------------------------------------------- signals
@@ -368,7 +368,13 @@ def cmd_signals_export(ctx: Context) -> int:
 
 
 def cmd_signals_show(ctx: Context) -> int:
-    with ctx.signal_store() as store:
+    from .store.signals import SignalStore
+
+    path = ctx.paths.check / "signals.db" if ctx.args.check else ctx.paths.signals_db
+    if ctx.args.check and not path.is_file():
+        print("no test decisions yet (qt861 ai cycle or qt861 run --once write them)")
+        return 0
+    with SignalStore(path) as store:
         rows = store.rows(instrument=ctx.args.instrument, mode=ctx.args.mode)
     for row in rows[-ctx.args.last :]:
         print(
@@ -451,6 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--instrument")
     p.add_argument("--mode")
     p.add_argument("--last", type=int, default=20)
+    p.add_argument("--check", action="store_true",
+                   help="the test decisions of `ai cycle` and `run --once` (data/check), not the live table")
     p.set_defaults(func=cmd_signals_show)
 
     for register in _EXTRA_GROUPS:
