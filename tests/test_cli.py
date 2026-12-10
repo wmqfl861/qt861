@@ -63,3 +63,50 @@ def test_signals_export_writes_live_rows_only(tmp_path, capsys):
 def test_unknown_instrument_is_a_clear_error(tmp_path):
     with pytest.raises(SystemExit, match="unknown instrument"):
         run(tmp_path, "macro", "cftc", "--instrument", "NOPE")
+
+
+def test_x_lookup_stops_on_an_http_error(tmp_path, monkeypatch, capsys):
+    # Review: an expired token made every account look MISSING.
+    from conftest import FakeHttp, response
+
+    run(tmp_path, "init")
+    monkeypatch.setenv("X_BEARER_TOKEN", "expired")
+    monkeypatch.setattr(cli.Context, "http", lambda self: FakeHttp(
+        lambda *a: response({"title": "Unauthorized"}, status=401)))
+    with pytest.raises(SystemExit, match="HTTP 401"):
+        run(tmp_path, "x", "lookup")
+    assert "MISSING" not in capsys.readouterr().out
+
+
+def test_log_rotation_survives_a_file_another_process_holds(tmp_path, capsys):
+    # Review (unverified on Windows): renaming a log another process has open fails there,
+    # and every record then printed a logging error. Simulated here with a refusing rename.
+    import logging
+
+    from qt861.logsetup import SharedRotatingFileHandler
+
+    handler = SharedRotatingFileHandler(tmp_path / "x.log", maxBytes=300, backupCount=2, encoding="utf-8")
+    refused = []
+
+    def refuse(source, dest):
+        refused.append(dest)
+        raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+
+    handler.rotator = refuse
+    logger = logging.getLogger("qt861.test.rotation")
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        for i in range(40):
+            logger.warning("line %d %s", i, "x" * 40)
+        assert len(refused) == 1  # tried once, then left alone for a while
+        assert "Logging error" not in capsys.readouterr().err
+        assert "line 39" in (tmp_path / "x.log").read_text(encoding="utf-8")
+        # Later the file is free again: the next rotation goes through.
+        handler.rotator = None
+        handler._retry_at = 0.0
+        logger.warning("after")
+        assert (tmp_path / "x.log.1").is_file()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()

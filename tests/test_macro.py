@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import json
 import math
-from datetime import date
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from qt861.macro import calendar as cal
-from qt861.macro.cftc import parse_rows, release_time, reports_as_of
+from qt861.macro.cftc import (
+    DELAYED_RELEASES,
+    RELEASE_SAFETY,
+    load_reports,
+    parse_rows,
+    release_time,
+    reports_as_of,
+    reports_path,
+    save_reports,
+)
 from qt861.macro.fred import (
     FredSeries,
     fetch_vintages,
@@ -35,6 +46,24 @@ def test_fred_vintages_are_read_as_of(tmp_path):
     assert path.exists() and again.latest_as_of(ts("2027-01-20 00:00")) == (date(2026, 11, 1), 300.4)
 
 
+def test_fred_revision_day_keeps_the_old_vintage_until_release():
+    # Review L9: payrolls revise the two previous months. On release day the old vintage
+    # ends the day before, and the new one is visible only from 08:35 New York.
+    frame = parse_observations({"observations": [
+        {"realtime_start": "2026-10-02", "realtime_end": "9999-12-31", "date": "2026-09-01", "value": "158900"},
+        {"realtime_start": "2026-11-06", "realtime_end": "2026-12-03", "date": "2026-10-01", "value": "159000"},
+        {"realtime_start": "2026-12-04", "realtime_end": "9999-12-31", "date": "2026-10-01", "value": "159050"},
+        {"realtime_start": "2026-12-04", "realtime_end": "9999-12-31", "date": "2026-11-01", "value": "159200"},
+    ]})
+    series = FredSeries("PAYEMS", frame)
+    # The daily decision at 00:10 UTC on release day still sees October as first published.
+    assert series.latest_as_of(ts("2026-12-04 00:10")) == (date(2026, 10, 1), 159000.0)
+    assert series.latest_as_of(ts("2026-12-04 13:30")) == (date(2026, 10, 1), 159000.0)
+    after = series.history_as_of(ts("2026-12-04 13:40"))
+    assert series.latest_as_of(ts("2026-12-04 13:40")) == (date(2026, 11, 1), 159200.0)
+    assert after[pd.Timestamp("2026-10-01")] == 159050.0
+
+
 def test_fred_default_visibility_is_next_day():
     frame = parse_observations({"observations": [
         {"realtime_start": "2026-12-09", "realtime_end": "9999-12-31", "date": "2026-12-08", "value": "3.88"},
@@ -59,6 +88,86 @@ def test_cftc_release_alignment():
     assert reports_as_of(frame, ts("2026-12-05 00:00")).empty
     out = reports_as_of(frame, ts("2026-12-08 00:00"), market="BITCOIN - CHICAGO MERCANTILE EXCHANGE")
     assert len(out) == 1 and out.iloc[0]["lev_money_positions_long"] == 5000
+
+
+def _cftc_rows(*report_dates: str, market: str = "BITCOIN - CHICAGO MERCANTILE EXCHANGE") -> list[dict]:
+    return [{"report_date_as_yyyy_mm_dd": f"{d}T00:00:00.000", "market_and_exchange_names": market,
+             "open_interest_all": str(30000 + i), "lev_money_positions_long": str(5000 + i)}
+            for i, d in enumerate(report_dates)]
+
+
+def test_cftc_shutdown_backlog_is_not_seen_early():
+    # Review B1: after the 2025 lapse in appropriations the 2025-10-14 report came out on
+    # 2025-11-25; the Friday rule had it visible from 2025-10-20.
+    assert release_time(date(2025, 10, 14)) == ts("2025-11-26 05:00")  # 00:00 New York the day after
+    assert release_time(date(2025, 12, 23)) == ts("2026-01-01 05:00")
+    new_york = ZoneInfo("America/New_York")
+    for report_date, published in DELAYED_RELEASES.items():
+        friday = report_date + timedelta(days=(4 - report_date.weekday()) % 7 or 7)
+        rule = datetime.combine(friday, time(15, 30), new_york) + RELEASE_SAFETY
+        # Each listed release is later than the rule with its margin, and counts from the day after.
+        assert release_time(report_date) > rule
+        assert release_time(report_date).astimezone(new_york) == datetime.combine(
+            published + timedelta(days=1), time(0, 0), new_york)
+    frame = parse_rows(_cftc_rows("2025-09-23", "2025-09-30", "2025-10-07", "2025-10-14"))
+    seen = reports_as_of(frame, ts("2025-11-20 12:00"))
+    assert [str(d) for d in seen["report_date"]] == ["2025-09-23", "2025-09-30"]
+    assert len(reports_as_of(frame, ts("2025-11-26 06:00"))) == 4
+    # Regular weeks keep the Friday rule and its margin.
+    assert release_time(date(2026, 12, 1)) == ts("2026-12-04 20:30") + RELEASE_SAFETY
+
+
+def test_cftc_reports_count_from_their_first_download(tmp_path):
+    macro = tmp_path / "macro"
+    # First download: history, timed by the rule.
+    save_reports(macro, "BTC", parse_rows(_cftc_rows("2026-11-17", "2026-11-24")), seen_at=ts("2026-12-01 00:00"))
+    stored = load_reports(macro, "BTC")
+    assert stored["first_seen_at"].isna().all()
+    assert list(stored["release_at"]) == [release_time(date(2026, 11, 17)), release_time(date(2026, 11, 24))]
+    # A later download brings a new report (Wednesday data, published two days later) and
+    # a renamed market for an old date.
+    rows = _cftc_rows("2026-11-17", "2026-11-24", "2026-12-02")
+    rows += _cftc_rows("2026-11-24", market="BITCOIN - CME (RENAMED)")
+    save_reports(macro, "BTC", parse_rows(rows), seen_at=ts("2026-12-04 21:00"))
+    stored = load_reports(macro, "BTC").set_index(["report_date", "market_and_exchange_names"])
+    new = stored.loc[(date(2026, 12, 2), "BITCOIN - CHICAGO MERCANTILE EXCHANGE")]
+    assert new["first_seen_at"] == ts("2026-12-04 21:00") and new["release_at"] == ts("2026-12-04 21:00")
+    renamed = stored.loc[(date(2026, 11, 24), "BITCOIN - CME (RENAMED)")]
+    assert pd.isna(renamed["first_seen_at"]) and renamed["release_at"] == release_time(date(2026, 11, 24))
+    # The sighting survives later downloads, and a row the source dropped is kept.
+    save_reports(macro, "BTC", parse_rows(_cftc_rows("2026-11-24", "2026-12-02")), seen_at=ts("2026-12-08 00:00"))
+    again = load_reports(macro, "BTC")
+    assert len(again) == 4
+    kept = again[again["report_date"] == date(2026, 12, 2)].iloc[0]
+    assert kept["first_seen_at"] == ts("2026-12-04 21:00")
+    assert reports_as_of(again, ts("2026-12-04 20:59"))["report_date"].max() == date(2026, 11, 24)
+    assert reports_as_of(again, ts("2026-12-04 21:00"))["report_date"].max() == date(2026, 12, 2)
+
+
+def test_cftc_file_from_older_rules_is_retimed(tmp_path):
+    # A file written before the late-release table must not keep the early times.
+    macro = tmp_path / "macro"
+    frame = parse_rows(_cftc_rows("2025-10-14"))
+    frame["release_at"] = ts("2025-10-20 20:30")
+    path = reports_path(macro, "BTC")
+    path.parent.mkdir(parents=True)
+    frame.to_parquet(path, index=False)
+    assert load_reports(macro, "BTC").iloc[0]["release_at"] == ts("2025-11-26 05:00")
+
+
+def test_snapshot_keeps_numpy_integer_positions(tmp_path):
+    # Review: CFTC position counts are numpy integers and were filtered out.
+    from qt861.config import REPO_ROOT, load_instruments
+    from qt861.macro.snapshot import MacroView
+
+    btc = load_instruments(REPO_ROOT / "config")["BTC"]
+    market = btc.cftc.get("primary_market")
+    macro = tmp_path / "macro"
+    save_reports(macro, "BTC", parse_rows(_cftc_rows("2026-11-24", market=market)), seen_at=ts("2026-12-01 00:00"))
+    view = MacroView(macro, btc)
+    latest = view.snapshot(ts("2026-12-09 00:00"))["cftc_latest"]
+    assert latest["open_interest_all"] == 30000 and type(latest["open_interest_all"]) is int
+    json.dumps(latest)
 
 
 def _write_export(path, rows):

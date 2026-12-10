@@ -267,7 +267,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
             for instrument in instruments:
                 frame = fetch_reports(http, instrument.cftc.get("name_like") or instrument.code,
                                       dataset=get("macro.cftc_dataset", DEFAULT_DATASET))
-                save_reports(ctx.paths.macro, instrument.code, frame)
+                save_reports(ctx.paths.macro, instrument.code, frame, seen_at=utc_now())
                 rows += len(frame)
             return f"{rows} rows"
 
@@ -286,6 +286,45 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
         macro_every = timedelta(hours=float(get("schedule.macro_every_hours", 6)))
         jobs.append(Job("fred", "imports", fred, macro_every))
         jobs.append(Job("cftc", "imports", cftc, macro_every))
+
+    if plan.news:
+        x_sources = [s for s in ctx.collect_config().enabled_sources() if s.kind == "x"]
+
+        x_every = timedelta(days=float(get("schedule.x_accounts_every_days", 7)))
+
+        def x_accounts(_due: datetime) -> str:
+            """Weekly: a renamed account silently drops out of ``from:`` queries."""
+            from ..collect.x_api import (
+                check_accounts,
+                last_account_check,
+                load_account_ids,
+                save_account_ids,
+            )
+            from ..config import load_watchlist
+
+            # Lookups are billed: a restart of the scheduler does not check again.
+            last = last_account_check(ctx.paths.news_db.parent)
+            if last is not None and utc_now() - last < x_every - timedelta(hours=1):
+                return f"checked {to_iso(last)}; next after {to_iso(last + x_every)}"
+            config = ctx.collect_config()
+            lines = []
+            for source in x_sources:
+                token = os.environ.get(str(source.options.get("token_env", "X_BEARER_TOKEN")))
+                if not token:
+                    lines.append(f"{source.id}: skipped, no token")
+                    continue
+                accounts = load_watchlist(config.base_dir / source.options["watchlist"])
+                news_dir = ctx.paths.news_db.parent
+                check = check_accounts(ctx.http(), token, [a.username for a in accounts], load_account_ids(news_dir))
+                save_account_ids(news_dir, check, utc_now())
+                if check.missing:
+                    logger.warning("X watch list %s: %s; fix config/watchlists", source.id, check.describe())
+                lines.append(f"{source.id}: {check.describe()}")
+            return "; ".join(lines)
+
+        if x_sources:
+            # Polled hourly; the check itself runs once per x_accounts_every_days.
+            jobs.append(Job("x_accounts", "imports", x_accounts, timedelta(hours=1)))
 
     if plan.ai:
         from ..ai.cli import live_pipeline

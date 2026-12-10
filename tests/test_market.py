@@ -35,6 +35,7 @@ from qt861.market.store import (
     completed_bars,
     latest_time,
     load_bars,
+    load_series,
     merge_live,
     resample_bars,
     write_parquet,
@@ -202,6 +203,14 @@ def test_downloader_end_to_end(tmp_path):
     again = downloader.sync(SPOT_1M, start=date(2026, 10, 1))
     assert again.skipped == 3 and again.downloaded == 0
 
+    # Review: with --verify, one CHECKSUM that cannot be fetched stopped the whole run.
+    # It is noted and the run goes on; a file whose checksum changed is fetched again.
+    del http.files[daily + "BTCUSDT-1m-2026-11-01.zip.CHECKSUM"]
+    http.add(daily + "BTCUSDT-1m-2026-11-02.zip", _month_csv("2026-11-02 00:00", 1) + "\n")
+    verified = downloader.sync(SPOT_1M, start=date(2026, 10, 1), verify=True)
+    assert verified.unverified == ["BTCUSDT-1m-2026-11-01.zip"] and "NOT VERIFIED" in verified.describe()
+    assert verified.downloaded == 1 and verified.skipped == 2
+
     # The monthly file for November appears: it replaces the daily files.
     clock[0] = ts("2026-12-08 08:00")
     http.add(monthly + "BTCUSDT-1m-2026-11.zip", _month_csv("2026-11-01 00:00", 30))
@@ -305,6 +314,70 @@ def test_live_sync_stores_only_closed_bars_and_resumes(tmp_path):
     assert result.rows == len(bars)
     sync.binance_klines("spot", "BTCUSDT")
     assert int(calls[-1]["startTime"]) == int(ts("2026-12-09 00:01").timestamp() * 1000)
+
+
+def test_live_sync_resumes_from_the_newest_row_after_a_long_stop(tmp_path):
+    # Review: after a stop longer than live_bootstrap_days the sync restarted at the
+    # bootstrap floor and left a silent gap.
+    from conftest import FakeHttp
+
+    calls = []
+
+    def handler(url, params, headers):
+        calls.append(params)
+        start = int(params["startTime"])
+        t = -(-start // 60_000) * 60_000
+        rows = [[t + i * 60_000, "1", "2", "0.5", "1.5", "3", t + i * 60_000 + 59_999, "4", 5, "1", "2", "0"]
+                for i in range(3)]
+        return response(rows)
+
+    clock = {"now": ts("2026-12-01 00:05")}
+    sync = LiveSync(FakeHttp(handler), tmp_path, Settings({"market": {"live_bootstrap_days": 3}}),
+                    now=lambda: clock["now"])
+    sync.binance_klines("spot", "BTCUSDT")
+    assert int(calls[0]["startTime"]) == int(ts("2026-11-28 00:05").timestamp() * 1000)  # first run: 3 days back
+    clock["now"] = ts("2026-12-09 00:00")  # eight days later
+    calls.clear()
+    sync.binance_klines("spot", "BTCUSDT")
+    assert int(calls[0]["startTime"]) == int(ts("2026-11-28 00:06").timestamp() * 1000)
+
+
+def test_live_metrics_report_a_gap_they_cannot_fill(tmp_path):
+    from conftest import FakeHttp
+
+    key = SeriesKey("binance", "um", "metrics", "BTCUSDT")
+    old = pd.DataFrame({"create_time": pd.to_datetime(["2026-10-01 00:00"], utc=True).astype("datetime64[ms, UTC]"),
+                        "sum_open_interest": [1.0]})
+    write_parquet(key.live_folder(tmp_path) / "2026-10-01.parquet", old)
+    sync = LiveSync(FakeHttp(lambda *a: response([])), tmp_path, Settings({}), now=lambda: ts("2026-12-09 00:00"))
+    result = sync.binance_metrics("BTCUSDT")
+    assert result.note and result.note.startswith("GAP 2026-09-30 23:55 to 2026-11-10 00:00")
+    assert "GAP" in result.describe()
+
+
+def test_live_funding_keeps_the_interval_of_a_refetched_row(tmp_path):
+    # Review: the first row of each response had no interval and overwrote the stored one.
+    from conftest import FakeHttp
+
+    def settlement(hour: str, rate: str) -> dict:
+        return {"symbol": "BTCUSDT", "fundingTime": int(ts(hour).timestamp() * 1000), "fundingRate": rate}
+
+    responses = [
+        [settlement("2026-12-08 00:00", "0.0001"), settlement("2026-12-08 08:00", "0.0002"),
+         settlement("2026-12-08 16:00", "0.0003")],
+        [settlement("2026-12-08 08:00", "0.0002"), settlement("2026-12-08 16:00", "0.0003"),
+         settlement("2026-12-09 00:00", "0.0004")],
+    ]
+    clock = {"now": ts("2026-12-08 16:01")}
+    sync = LiveSync(FakeHttp(lambda *a: response(responses.pop(0))), tmp_path, Settings({}),
+                    now=lambda: clock["now"])
+    sync.binance_funding("BTCUSDT")
+    clock["now"] = ts("2026-12-09 00:01")
+    sync.binance_funding("BTCUSDT")
+    stored = load_series(SeriesKey("binance", "um", "fundingRate", "BTCUSDT"), tmp_path, "calc_time")
+    intervals = stored["funding_interval_hours"]
+    assert pd.isna(intervals.iloc[0])  # nothing stored before the first settlement
+    assert intervals.iloc[1:].tolist() == [8.0, 8.0, 8.0]
 
 
 def test_sync_instrument_isolates_failures(tmp_path):

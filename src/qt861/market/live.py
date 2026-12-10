@@ -30,7 +30,7 @@ import pandas as pd
 
 from ..clock import utc_now
 from ..collect.base import FetchError
-from .store import INTERVALS, SeriesKey, latest_time, merge_live
+from .store import INTERVALS, SeriesKey, latest_time, load_series, merge_live
 
 logger = logging.getLogger(__name__)
 
@@ -181,11 +181,18 @@ class SyncResult:
     requests: int = 0
     newest: str | None = None
     error: str | None = None
+    #: A gap the source can no longer fill (it serves only recent data).
+    note: str | None = None
 
     def describe(self) -> str:
         if self.error:
             return f"FAIL  {self.series:<40} {self.error}"
-        return f"OK    {self.series:<40} {self.rows:>6} rows in {self.requests} request(s), newest {self.newest or '-'}"
+        text = f"OK    {self.series:<40} {self.rows:>6} rows in {self.requests} request(s), newest {self.newest or '-'}"
+        return f"{text}; {self.note}" if self.note else text
+
+    def gap(self, start: datetime, end: datetime) -> None:
+        self.note = f"GAP {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} UTC: no longer served by the source"
+        logger.warning("market sync %s: %s", self.series, self.note)
 
 
 class LiveSync:
@@ -214,13 +221,13 @@ class LiveSync:
         return json.loads(response.content)
 
     def _start(self, key: SeriesKey, time_col: str, step: timedelta) -> datetime:
-        """Resume after the newest stored row, but never reach back past the bootstrap window."""
-        now = self._now()
-        floor = _align(now - self.bootstrap, step)
+        """Resume at the newest stored row, however long ago (a stop longer than the
+        bootstrap window must not leave a silent gap); with nothing stored, go back the
+        bootstrap window."""
         newest = latest_time(key, self.market_dir, time_col)
         if newest is None:
-            return floor
-        return max(newest.to_pydatetime() - step, floor)
+            return _align(self._now() - self.bootstrap, step)
+        return newest.to_pydatetime() - step
 
     def _store(self, key: SeriesKey, frame: pd.DataFrame, time_col: str, result: SyncResult,
                step: timedelta | None) -> None:
@@ -273,8 +280,24 @@ class LiveSync:
         frame = parse_binance_funding(rows)  # type: ignore[arg-type]
         # Settlement times can sit a few milliseconds after the hour, as in the archive.
         frame = frame[frame["calc_time"] <= pd.Timestamp(self._now())]
-        self._store(key, frame, "calc_time", result, None)
+        self._store(key, self._first_interval(key, frame), "calc_time", result, None)
         return result
+
+    def _first_interval(self, key: SeriesKey, frame: pd.DataFrame) -> pd.DataFrame:
+        """The first settlement of a response has no gap to measure inside it: take the gap
+        to the stored settlement before it, so that a row fetched again keeps its interval."""
+        if frame.empty or pd.notna(frame["funding_interval_hours"].iloc[0]):
+            return frame
+        first = frame["calc_time"].iloc[0]
+        before = load_series(key, self.market_dir, "calc_time", start=(first - pd.Timedelta(days=2)).to_pydatetime(),
+                             end=first.to_pydatetime())
+        before = before[before["calc_time"] < first - pd.Timedelta(minutes=30)]
+        if before.empty:
+            return frame
+        frame = frame.copy()
+        gap = (first - before["calc_time"].iloc[-1]).total_seconds() / 3600
+        frame.loc[frame.index[0], "funding_interval_hours"] = float(round(gap))
+        return frame
 
     def binance_metrics(self, symbol: str, start: datetime | None = None) -> SyncResult:
         key = SeriesKey("binance", "um", "metrics", symbol)
@@ -282,8 +305,11 @@ class LiveSync:
         base = self._api("binance_um_api", "https://fapi.binance.com") + "/futures/data/"
         now = self._now()
         # The exchange serves only the last 30 days of these statistics.
-        cursor = max(start or self._start(key, "create_time", timedelta(minutes=5)),
-                     now - timedelta(days=29))
+        resume = start or self._start(key, "create_time", timedelta(minutes=5))
+        served = now - timedelta(days=29)
+        if resume < served:
+            result.gap(resume, served)
+        cursor = max(resume, served)
         while cursor < now:
             end = min(cursor + timedelta(minutes=5 * 499), now)
             responses = {}
@@ -327,6 +353,9 @@ class LiveSync:
                                    "since": int(since.timestamp())})
         result.requests += 1
         frame, _ = parse_kraken_ohlc(payload)  # type: ignore[arg-type]
+        # Kraken serves only the latest 720 bars, whatever ``since`` says.
+        if len(frame) and frame["open_time"].min() > pd.Timestamp(since) + pd.Timedelta(step):
+            result.gap(since, frame["open_time"].min().to_pydatetime())
         self._store(key, frame, "open_time", result, step)
         return result
 

@@ -512,6 +512,30 @@ def test_backup_copies_databases_and_keeps_recent_days(tmp_path, capsys):
     assert "backup written to" in capsys.readouterr().out
 
 
+def test_weekly_x_account_check_is_not_repeated_on_restart(tmp_path, monkeypatch, capsys):
+    from conftest import FakeHttp, response
+
+    lookups = []
+
+    def handler(url, params, headers):
+        lookups.append(url)
+        names = params.get("usernames", "").split(",")
+        return response({"data": [{"id": str(i), "username": n} for i, n in enumerate(names)]})
+
+    data = ["--data", str(tmp_path / "data")]
+    assert cli.main([*data, "init"]) == 0
+    monkeypatch.setenv("X_BEARER_TOKEN", "TOKEN")
+    monkeypatch.setattr(cli.Context, "http", lambda self: FakeHttp(handler))
+    args = [*data, "run", "--once", "--no-market", "--no-imports", "--no-ai"]
+    assert cli.main(args) == 0
+    assert lookups and (tmp_path / "data" / "news" / "x_accounts.json").is_file()
+    count = len(lookups)
+    assert cli.main(args) == 0  # a restart within the week: no new (billed) lookups
+    assert len(lookups) == count
+    assert cli.main([*data, "status"]) == 0
+    assert "x_accounts" in capsys.readouterr().out
+
+
 def test_only_one_scheduler_per_data_directory(tmp_path):
     import subprocess
     import sys

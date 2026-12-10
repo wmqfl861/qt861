@@ -94,6 +94,9 @@ schedule:
   derivatives_sync_every_minutes: 5
   calendar_import_every_minutes: 10
   macro_every_hours: 6
+  # Look the X watch list up (about 0.010 USD per account): a renamed account matches no
+  # "from:" query and would drop out without an error.
+  x_accounts_every_days: 7
 
 backup:
   # Daily copy of the news, research and signal databases (market data can be downloaded

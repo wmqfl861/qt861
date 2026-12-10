@@ -190,6 +190,66 @@ def test_snapshot_uses_hourly_backfill_before_live_minutes(tmp_path):
     assert late["derivatives"]["dvol_change_1w"] == 5.0
 
 
+def test_basis_and_premium_compare_prices_of_one_moment(tmp_path):
+    # Review L11: the latest spot close divided by an hourly reference close (or a
+    # perpetual close synced every 5 minutes) mixed up to an hour of price moves into the
+    # basis. Here the true basis and premium are 0 while the price trends.
+    market_dir = tmp_path / "market"
+    times = pd.date_range(ts("2026-01-01 00:00"), periods=10 * 1440, freq="1min").astype("datetime64[ms, UTC]")
+    close = 50_000 * np.exp(np.arange(len(times)) * 0.0002)
+    store_exchange(market_dir, pd.DataFrame({"open_time": times, "open": close, "high": close, "low": close,
+                                             "close": close, "volume": 1.0, "quote_volume": close}))
+    spot = pd.Series(close, index=times + pd.Timedelta(minutes=1))  # by close time
+    hours = pd.date_range(ts("2026-01-01 00:00"), periods=10 * 24, freq="1h").astype("datetime64[ms, UTC]")
+    hourly_close = spot.reindex(hours + pd.Timedelta(hours=1)).to_numpy()
+    reference = SeriesKey("coinbase", "spot", "klines", "BTC-USD", "1h")
+    write_parquet(reference.folder(market_dir) / "2026-01.parquet",
+                  pd.DataFrame({"open_time": hours, "open": hourly_close, "high": hourly_close, "low": hourly_close,
+                                "close": hourly_close}))
+    # The perpetual trades at the spot price, but its last sync is 5 minutes old.
+    perp = pd.DataFrame({"open_time": times, "open": close, "high": close, "low": close, "close": close,
+                         "volume": 1.0, "quote_volume": close})
+    as_of = ts("2026-01-08 12:45")
+    perp = perp[perp["open_time"] + pd.Timedelta(minutes=1) <= pd.Timestamp(as_of) - pd.Timedelta(minutes=5)]
+    perp_key = SeriesKey("binance", "um", "klines", "BTCUSDT", "1m")
+    for day, part in perp.groupby(perp["open_time"].dt.strftime("%Y-%m-%d")):
+        write_parquet(perp_key.folder(market_dir) / f"{day}.parquet", part.reset_index(drop=True))
+
+    view = MarketView(market_dir, BTC, as_of, as_of)
+    snap = view.snapshot(as_of)
+    # The old way: 45 minutes of a 0.02 %/minute trend, about 90 bps of fake basis.
+    assert snap["price"] / snap["usd_reference"]["coinbase:BTC-USD"]["price"] - 1 > 0.008
+    assert snap["usd_reference"]["coinbase:BTC-USD"]["usdt_basis_bps"] == pytest.approx(0, abs=0.01)
+    assert snap["derivatives"]["perp_premium_bps"] == pytest.approx(0, abs=0.01)
+    # No spot close near the reference's last close: the basis is left out, not guessed.
+    gap = pd.DataFrame({"open_time": times, "open": close, "high": close, "low": close, "close": close})
+    gap = gap[(gap["open_time"] < pd.Timestamp(ts("2026-01-08 11:50"))) | (gap["open_time"] >= pd.Timestamp(ts("2026-01-08 12:10")))]
+    view._closes = MarketView._close_series(gap, "1m")
+    assert view.snapshot(as_of)["usd_reference"]["coinbase:BTC-USD"]["usdt_basis_bps"] is None
+
+
+def test_volume_z_compares_whole_days(tmp_path):
+    # Review: calendar-day sums put two partial days into the 30-day baseline, so a
+    # steady volume read as z = 0.18 to 0.26.
+    market_dir = tmp_path / "market"
+    bars = exchange_bars("2026-01-01 00:00", 40 * 1440)
+    bars["quote_volume"] = 1.0
+    as_of = pd.Timestamp(ts("2026-02-05 12:00"))
+    second_day = (bars["open_time"] >= as_of - pd.Timedelta(days=2)) & (bars["open_time"] < as_of - pd.Timedelta(days=1))
+    bars.loc[second_day, "quote_volume"] = 2.0
+    store_exchange(market_dir, bars)
+    view = MarketView(market_dir, BTC, as_of.to_pydatetime(), as_of.to_pydatetime())
+    volume = view.snapshot(as_of.to_pydatetime())["volume"]
+    baseline = np.array([2880.0] + [1440.0] * 28)  # the 29 whole days before the last 24 hours
+    assert volume["quote_volume_24h"] == 1440
+    assert volume["volume_z_vs_30d"] == round((1440 - baseline.mean()) / baseline.std(), 2)
+    # A steady volume has no z at all (no spread to compare with), not a positive one.
+    bars["quote_volume"] = 1.0
+    store_exchange(market_dir, bars)
+    steady = MarketView(market_dir, BTC, as_of.to_pydatetime(), as_of.to_pydatetime())
+    assert steady.snapshot(as_of.to_pydatetime())["volume"]["volume_z_vs_30d"] is None
+
+
 # ------------------------------------------------------------ review fixes (L12)
 
 

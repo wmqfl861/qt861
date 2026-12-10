@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+import numbers
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .calendar import load_calendar, recent_releases, upcoming_events
@@ -31,9 +33,16 @@ FRED_LABELS = {
 def _clean(value):
     if value is None:
         return None
+    if isinstance(value, np.generic):  # numpy numbers -> plain Python ones for JSON
+        value = value.item()
     if isinstance(value, float) and math.isnan(value):
         return None
     return value
+
+
+def _is_number(value) -> bool:
+    """Plain or numpy numbers (CFTC position counts are numpy integers), not booleans."""
+    return isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
 
 
 class MacroView:
@@ -90,9 +99,8 @@ class MacroView:
             market = self.instrument.cftc.get("primary_market")
             reports = reports_as_of(self.cftc, as_of, market)
             if not reports.empty:
-                latest = reports.sort_values("release_at").iloc[-1]
-                keep = {k: _clean(v) for k, v in latest.items()
-                        if isinstance(v, (int, float)) and not isinstance(v, bool)}
+                latest = reports.sort_values(["report_date", "release_at"]).iloc[-1]
+                keep = {k: _clean(v) for k, v in latest.items() if _is_number(v)}
                 out["cftc_latest"] = {
                     "report_date": str(latest.get("report_date_as_yyyy_mm_dd", ""))[:10],
                     "released_at": latest["release_at"].isoformat(),

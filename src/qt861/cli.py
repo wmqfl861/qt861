@@ -8,7 +8,6 @@ Every command accepts ``--data`` and ``--config`` before the group name.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sys
 from datetime import datetime, timedelta
@@ -263,30 +262,29 @@ def _x_parts(ctx: Context):
 
 
 def cmd_x_lookup(ctx: Context) -> int:
-    """Resolve usernames to ids: confirms every account exists (0.010 USD per user)."""
+    """Check that every watch-list account exists (billed per user, about 0.010 USD); keeps
+    their ids so that a later check can tell a renamed account from a deleted one."""
+    from .collect.base import FetchError
+    from .collect.x_api import check_accounts, load_account_ids, save_account_ids
+
     config, source, accounts, token, _ = _x_parts(ctx)
     if not token:
         raise SystemExit("X_BEARER_TOKEN is not set")
-    http = ctx.http()
-    missing = []
-    names = [a.username for a in accounts]
-    for i in range(0, len(names), 100):
-        chunk = names[i : i + 100]
-        resp = http.get(
-            "https://api.x.com/2/users/by",
-            params={"usernames": ",".join(chunk), "user.fields": "id,username,name,verified"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        payload = json.loads(resp.content or b"{}")
-        found = {u["username"].lower(): u for u in payload.get("data") or []}
-        for name in chunk:
-            user = found.get(name.lower())
-            if user:
-                print(f"OK      @{name:<18} id={user['id']:<20} {user.get('name', '')}")
-            else:
-                missing.append(name)
-                print(f"MISSING @{name}")
-    return 1 if missing else 0
+    news_dir = ctx.paths.news_db.parent
+    try:
+        check = check_accounts(ctx.http(), token, [a.username for a in accounts], load_account_ids(news_dir))
+    except FetchError as exc:
+        raise SystemExit(f"{exc}\nNothing was checked: look at X_BEARER_TOKEN and the account's credits.") from None
+    save_account_ids(news_dir, check, utc_now())
+    for account in accounts:
+        name = account.username
+        if name.lower() in check.found:
+            print(f"OK      @{name:<18} id={check.found[name.lower()]}")
+        elif name in check.renamed:
+            print(f"RENAMED @{name:<18} now @{check.renamed[name]}: change it in the watch list")
+        else:
+            print(f"MISSING @{name}")
+    return 1 if check.missing else 0
 
 
 def cmd_x_backfill(ctx: Context) -> int:
@@ -335,7 +333,7 @@ def cmd_macro_cftc(ctx: Context) -> int:
     name_like = instrument.cftc.get("name_like") or instrument.code
     dataset = ctx.settings.get("macro.cftc_dataset", DEFAULT_DATASET)
     frame = fetch_reports(ctx.http(), name_like, dataset=dataset)
-    path = save_reports(ctx.paths.macro, instrument.code, frame)
+    path = save_reports(ctx.paths.macro, instrument.code, frame, seen_at=utc_now())
     print(f"{len(frame)} rows -> {path}")
     return 0
 
@@ -476,7 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     ctx = Context(args)
-    setup_logging(ctx.paths.logs if args.group not in ("doctor",) else None, args.verbose, quiet=args.quiet)
+    setup_logging(ctx.paths.logs if args.group not in ("doctor",) else None, args.verbose, quiet=args.quiet,
+                  name="qt861" if args.group == "run" else "qt861-cli")
     return int(args.func(ctx) or 0)
 
 

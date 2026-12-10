@@ -3,7 +3,10 @@
 A backtest must use the number that was published at the time, not today's revised
 value. ALFRED keeps every vintage: each observation row carries ``realtime_start`` and
 ``realtime_end``, the dates between which that value was the current one. Reading "as of"
-a decision time means keeping the rows whose real-time period contains that time.
+a decision time means taking, for each date, the newest vintage already visible then.
+``realtime_end`` is not used: on a revision day the old vintage ends the day before, while
+the new one only becomes visible at its release time, and the old value must stay in view
+until then.
 
 Release timing is coarse: FRED dates vintages by day, not by minute. By default a vintage
 counts as visible from 00:00 UTC on the day *after* its ``realtime_start``, which never
@@ -53,16 +56,15 @@ class FredSeries:
     frame: pd.DataFrame  # date, value, realtime_start, realtime_end
 
     def visible_rows(self, as_of: datetime) -> pd.DataFrame:
-        """Vintage rows that were current at ``as_of``."""
+        """Vintage rows already published at ``as_of`` (older vintages of a date included;
+        :meth:`history_as_of` keeps the newest per date)."""
         frame = self.frame
         if frame.empty:
             return frame
         available = frame["realtime_start"].map(
             lambda day: vintage_visible_at(self.series_id, day)
         )
-        as_of_day = as_of.astimezone(UTC).date()
-        mask = (available <= as_of) & (frame["realtime_end"] >= as_of_day)
-        return frame[mask]
+        return frame[available <= as_of]
 
     def history_as_of(self, as_of: datetime) -> pd.Series:
         """The whole series as it looked at ``as_of``: observation date -> value."""

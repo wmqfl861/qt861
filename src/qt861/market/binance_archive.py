@@ -140,6 +140,8 @@ class DownloadReport:
     rows: int = 0
     failed: list[str] = field(default_factory=list)
     merged_months: list[str] = field(default_factory=list)
+    #: Present files whose CHECKSUM could not be read with ``--verify``: kept, not checked.
+    unverified: list[str] = field(default_factory=list)
 
     def describe(self) -> str:
         text = (
@@ -148,6 +150,8 @@ class DownloadReport:
         )
         if self.merged_months:
             text += f", {len(self.merged_months)} month(s) merged from daily files"
+        if self.unverified:
+            text += f", {len(self.unverified)} NOT VERIFIED (no CHECKSUM): {', '.join(self.unverified[:5])}"
         if self.failed:
             text += f", {len(self.failed)} FAILED: {', '.join(self.failed[:5])}"
         return text
@@ -367,7 +371,7 @@ class ArchiveDownloader:
             covered = target_path(dataset, self.market_dir, remote.period[:7])
             if not remote.monthly and covered.is_file():
                 report.skipped += 1  # already merged into its month
-            elif path.is_file() and not (verify and self._changed(remote, path)):
+            elif path.is_file() and not (verify and self._changed(remote, path, report)):
                 report.skipped += 1
             else:
                 todo.append(remote)
@@ -388,8 +392,15 @@ class ArchiveDownloader:
         self._tidy(dataset, report, today)
         return report
 
-    def _changed(self, remote: RemoteFile, path: Path) -> bool:
-        expected = self._checksum(remote)
+    def _changed(self, remote: RemoteFile, path: Path, report: DownloadReport) -> bool:
+        """Whether a present file differs from the archive's; a CHECKSUM that cannot be
+        read leaves the file as it is (noted in the report) instead of stopping the run."""
+        try:
+            expected = self._checksum(remote)
+        except Exception as exc:
+            logger.warning("%s: cannot verify: %s", remote.key, exc)
+            report.unverified.append(remote.name)
+            return False
         return read_metadata(path).get("sha256") != expected
 
     def _checksum(self, remote: RemoteFile) -> str:

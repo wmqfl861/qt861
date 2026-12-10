@@ -274,6 +274,97 @@ def test_x_collector_recovers_when_since_id_is_too_old(clock):
     assert result.truncated  # reported as a possible gap
 
 
+def _post_id(when: str) -> str:
+    """A snowflake id for a creation time."""
+    from qt861.collect.x_api import SNOWFLAKE_EPOCH_MS
+
+    return str((int(ts(when).timestamp() * 1000) - SNOWFLAKE_EPOCH_MS) << 22)
+
+
+def test_x_resume_points_survive_a_watch_list_change(clock):
+    # Review L8: resume points were kept per query text; a list change repacked the
+    # queries and restarted them 24 hours back, silently skipping a longer outage.
+    calls = []
+
+    def handler(url, params, headers):
+        calls.append(dict(params))
+        return response({"meta": {"result_count": 0}})
+
+    old_point = _post_id("2026-12-06 00:00")  # three days before the clock
+    from qt861.collect.x_api import _query_key
+
+    collector = XCollector(_x_source(), FakeHttp(handler), now_fn=clock, accounts=ACCOUNTS, token="TOKEN",
+                           sleep_fn=lambda s: None)
+    # A cursor of the old kind (one id per query text) carries over to the accounts.
+    state = SourceState(cursor={"since_id": {_query_key(collector.queries[0]): old_point}})
+    first = collector.fetch(state)
+    assert calls[-1]["since_id"] == old_point and not first.truncated
+    assert first.state.cursor == {"since_id_by_account": {"saylor": old_point, "glassnode": old_point}}
+    # One account added: a different query, still resumed from the old point, not 24 hours back.
+    grown = [*ACCOUNTS, WatchedAccount("newacct", "New", "media", "2026-12-09")]
+    changed = XCollector(_x_source(), FakeHttp(handler), now_fn=clock, accounts=grown, token="TOKEN",
+                         sleep_fn=lambda s: None)
+    assert changed.queries != collector.queries
+    changed.fetch(first.state)
+    assert calls[-1]["since_id"] == old_point and "start_time" not in calls[-1]
+    # A cursor of the old kind whose query is gone: its oldest id is the floor for everyone.
+    orphan = SourceState(cursor={"since_id": {"deadbeef0000": old_point}})
+    changed.fetch(orphan)
+    assert calls[-1]["since_id"] == old_point
+
+
+def test_x_page_cap_moves_the_resume_point_on(clock):
+    # Review: at max_pages the resume point stayed put, so every poll read (and paid for)
+    # the same newest pages again.
+    newest, older = _post_id("2026-12-09 11:00"), _post_id("2026-12-09 10:00")
+
+    def handler(url, params, headers):
+        return response({"data": [{"id": newest if "next_token" not in params else older, "text": "x",
+                                   "author_id": "1"}],
+                         "includes": {"users": [{"id": "1", "username": "saylor"}]},
+                         "meta": {"result_count": 1, "newest_id": newest, "oldest_id": older, "next_token": "more"}})
+
+    collector = XCollector(_x_source(max_pages=2), FakeHttp(handler), now_fn=clock, accounts=ACCOUNTS[:1],
+                           token="TOKEN", sleep_fn=lambda s: None)
+    result = collector.fetch(SourceState(cursor={"since_id_by_account": {"saylor": _post_id("2026-12-08 00:00")}}))
+    assert result.truncated  # the skipped stretch is reported as a possible gap
+    assert result.state.cursor["since_id_by_account"]["saylor"] == newest
+
+
+def test_x_post_time_reads_the_snowflake():
+    from qt861.collect.x_api import post_time
+
+    assert post_time(_post_id("2026-12-09 10:30")) == ts("2026-12-09 10:30")
+    assert post_time("not an id") is None
+
+
+def test_x_account_check_tells_a_rename_from_a_deleted_account(tmp_path):
+    # Review (unverified): a renamed account matches no "from:" query, without an error.
+    from qt861.collect.x_api import (
+        check_accounts,
+        last_account_check,
+        load_account_ids,
+        save_account_ids,
+    )
+
+    def handler(url, params, headers):
+        if url.endswith("/users/by"):
+            names = params["usernames"].split(",")
+            return response({"data": [{"id": "1", "username": "Saylor"}] if "saylor" in names else [],
+                             "errors": [{"value": n} for n in names if n != "saylor"]})
+        assert url.endswith("/users") and params["ids"] == "2"
+        return response({"data": [{"id": "2", "username": "glassnode_new"}]})
+
+    check = check_accounts(FakeHttp(handler), "TOKEN", ["saylor", "glassnode", "gone"], {"glassnode": "2"})
+    assert check.found == {"saylor": "1"} and check.missing == ["glassnode", "gone"]
+    assert check.renamed == {"glassnode": "glassnode_new"}
+    assert check.describe() == "1 found, RENAMED @glassnode -> @glassnode_new, MISSING @gone"
+    save_account_ids(tmp_path, check, ts("2026-12-09 00:00"))
+    assert load_account_ids(tmp_path) == {"saylor": "1"} and last_account_check(tmp_path) == ts("2026-12-09 00:00")
+    with pytest.raises(FetchError, match="HTTP 401"):
+        check_accounts(FakeHttp(lambda *a: response({}, status=401)), "TOKEN", ["saylor"])
+
+
 def test_x_collector_without_token_refuses(clock):
     collector = XCollector(_x_source(), FakeHttp(lambda *a: response({})), now_fn=clock, accounts=ACCOUNTS, token="")
     with pytest.raises(FetchError, match="X_BEARER_TOKEN"):
@@ -295,6 +386,44 @@ def test_x_backfill_stores_backfill_items_and_respects_cap(tmp_path):
     assert stats.n_new == 5 and client.posts_read == 5  # stopped at the cap before page 2
     versions = store.versions("x_btc", "0")
     assert versions[0].ingest_mode == "backfill"
+    store.close()
+
+
+def test_x_backfill_resumes_where_it_stopped(tmp_path):
+    # Review: a stopped history download had no resume point; running it again read and
+    # paid for everything again.
+    from qt861.store.news_db import SourceRecord
+
+    store = NewsStore(tmp_path / "n.db")
+    store.register_source(SourceRecord("x_btc", "x", "X", "social"), ts("2026-12-01 00:00"))
+    calls = []
+
+    def page(ids: list[int], token: str | None) -> dict:
+        return {"data": [{"id": str(i), "text": f"p{i}", "author_id": "1", "created_at": "2025-01-01T00:00:00Z"}
+                         for i in ids],
+                "includes": {"users": [{"id": "1", "username": "saylor"}]},
+                "meta": {"result_count": len(ids), "newest_id": str(max(ids)), "oldest_id": str(min(ids)),
+                         **({"next_token": token} if token else {})}}
+
+    def handler(url, params, headers):
+        calls.append(dict(params))
+        if params.get("until_id") == "96":
+            return response(page([95, 94], None))
+        return response(page([99, 98, 97, 96], "n2"))
+
+    window = (ts("2025-01-01 00:00"), ts("2025-02-01 00:00"))
+    client = XClient(FakeHttp(handler), "TOKEN", sleep_fn=lambda s: None)
+    backfill_x(store, client, "x_btc", ACCOUNTS[:1], *window, max_posts=4)
+    assert client.posts_read == 4 and "end_time" in calls[0]
+    # Run again: it asks only for posts below the oldest one stored, without end_time.
+    again = XClient(FakeHttp(handler), "TOKEN", sleep_fn=lambda s: None)
+    stats = backfill_x(store, again, "x_btc", ACCOUNTS[:1], *window)
+    assert calls[1]["until_id"] == "96" and "end_time" not in calls[1] and "start_time" in calls[1]
+    assert again.posts_read == 2 and stats.n_new == 2
+    # Finished: a third run reads nothing.
+    third = XClient(FakeHttp(handler), "TOKEN", sleep_fn=lambda s: None)
+    backfill_x(store, third, "x_btc", ACCOUNTS[:1], *window)
+    assert third.posts_read == 0 and len(calls) == 2
     store.close()
 
 

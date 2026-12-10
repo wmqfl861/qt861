@@ -23,7 +23,12 @@ LOOKBACK = timedelta(days=35)
 METRICS_DELAY = pd.Timedelta(minutes=5)
 #: Older values are left out of a snapshot rather than shown as if current.
 FRESH = pd.Timedelta(minutes=60)
+#: A ratio of two prices (USDT basis, perpetual premium) uses closes of the same moment;
+#: further apart than this, the price move in between would show up as a fake basis.
+PAIR_TOLERANCE = pd.Timedelta(minutes=2)
 FUNDING_STALE = pd.Timedelta(hours=24)
+#: Share of a 24-hour window's bars that must exist for its volume to be compared.
+VOLUME_COVERAGE = 0.95
 
 
 def _pct(new: float | None, old: float | None) -> float | None:
@@ -75,6 +80,7 @@ class MarketView:
             self.references[f"{ref['source']}:{ref['symbol']}"] = self._layered(
                 market_dir, (ref["source"], "spot", "klines", ref["symbol"]), lo, hi, fine=fine)
         self._closes = self._close_series(self.bars, self.interval)
+        self._perp_closes = self._close_series(self.perp, "1m")
 
     @classmethod
     def _layered(cls, market_dir, parts: tuple, lo, hi, *, fine: str = "1m", coarse: str = "1h") -> pd.Series:
@@ -98,6 +104,19 @@ class MarketView:
             return pd.Series(dtype="float64", index=pd.DatetimeIndex([], tz="UTC"))
         known = bars["open_time"] + pd.Timedelta(INTERVALS[interval])
         return pd.Series(bars["close"].to_numpy(), index=pd.DatetimeIndex(known)).sort_index()
+
+    def _paired(self, other: pd.Series, t: pd.Timestamp) -> tuple[float, float] | None:
+        """Spot and ``other`` closes of one moment: the latest at which both have a close
+        (each within :data:`PAIR_TOLERANCE` of it), not older than :data:`FRESH`."""
+        spot, other = self._closes[:t], other[:t]
+        if spot.empty or other.empty:
+            return None
+        when = min(spot.index[-1], other.index[-1])
+        spot, other = spot[:when], other[:when]
+        if (spot.empty or other.empty or t - when > FRESH or when - spot.index[-1] > PAIR_TOLERANCE
+                or when - other.index[-1] > PAIR_TOLERANCE):
+            return None
+        return float(spot.iloc[-1]), float(other.iloc[-1])
 
     def price_at(self, as_of: datetime) -> float | None:
         closes = self._closes[: pd.Timestamp(as_of)]
@@ -138,32 +157,39 @@ class MarketView:
             "1m": _round((last - month.min()) / (month.max() - month.min()), 3) if month.max() > month.min() else None,
         }
         out["volume"] = self._volume(t)
-        out["derivatives"] = self._derivatives(t, last)
-        out["usd_reference"] = self._references(t, last)
+        out["derivatives"] = self._derivatives(t)
+        out["usd_reference"] = self._references(t)
         return out
 
     def _volume(self, t: pd.Timestamp) -> dict | None:
         bars = self.bars
         if bars.empty or "quote_volume" not in bars:
             return None
-        known = bars[bars["open_time"] + pd.Timedelta(INTERVALS[self.interval]) <= t]
+        step = pd.Timedelta(INTERVALS[self.interval])
+        known = bars[bars["open_time"] + step <= t]
         recent = known[known["open_time"] >= t - pd.Timedelta(days=1)]
         month = known[known["open_time"] >= t - pd.Timedelta(days=30)]
         if recent.empty or month.empty:
             return None
-        daily = month.set_index("open_time")["quote_volume"].resample("1D").sum()
-        daily = daily[daily > 0]
+        # 24-hour windows counted back from t (0 = the last 24 hours), so that every sum
+        # covers a whole day; windows with missing bars (the start of the data, gaps) are
+        # left out of the comparison.
+        window = (t - (month["open_time"] + step)) // pd.Timedelta(days=1)
+        grouped = month.groupby(window.to_numpy())["quote_volume"]
+        sums, counts = grouped.sum(), grouped.count()
+        whole = sums[(counts >= VOLUME_COVERAGE * (pd.Timedelta(days=1) / step)) & (sums > 0)]
+        baseline = whole.drop(0, errors="ignore")
         last_day = float(recent["quote_volume"].sum())
         z = None
-        if len(daily) >= 10 and daily.std(ddof=0) > 0:
-            z = (last_day - daily.mean()) / daily.std(ddof=0)
+        if 0 in whole.index and len(baseline) >= 10 and baseline.std(ddof=0) > 0:
+            z = (last_day - baseline.mean()) / baseline.std(ddof=0)
         taker = None
         if "taker_buy_volume" in recent and recent["volume"].sum() > 0:
             taker = float(recent["taker_buy_volume"].sum() / recent["volume"].sum())
         return {"quote_volume_24h": _round(last_day, 0), "volume_z_vs_30d": _round(z, 2),
                 "taker_buy_share_24h": _round(taker, 3)}
 
-    def _derivatives(self, t: pd.Timestamp, spot: float) -> dict:
+    def _derivatives(self, t: pd.Timestamp) -> dict:
         out: dict = {}
         if not self.funding.empty:
             known = self.funding[self.funding["calc_time"] <= t]
@@ -198,9 +224,9 @@ class MarketView:
                 out["all_accounts_long_short"] = _round(row.get("count_long_short_ratio"), 3)
                 out["taker_buy_sell_ratio"] = _round(row.get("sum_taker_long_short_vol_ratio"), 3)
         if not self.perp.empty:
-            perp = self._close_series(self.perp, "1m")[:t]
-            if len(perp) and t - perp.index[-1] <= FRESH:
-                out["perp_premium_bps"] = _round((float(perp.iloc[-1]) / spot - 1) * 1e4, 2)
+            pair = self._paired(self._perp_closes, t)
+            if pair is not None:
+                out["perp_premium_bps"] = _round((pair[1] / pair[0] - 1) * 1e4, 2)
         if not self.dvol.empty:
             dvol = self.dvol[:t]
             if len(dvol) and t - dvol.index[-1] <= FRESH:
@@ -209,13 +235,14 @@ class MarketView:
                 out["dvol_change_1w"] = _round(float(dvol.iloc[-1]) - float(week.iloc[-1]), 2) if len(week) else None
         return out
 
-    def _references(self, t: pd.Timestamp, spot: float) -> dict:
+    def _references(self, t: pd.Timestamp) -> dict:
         out = {}
         for name, series in self.references.items():
             if series.empty:
                 continue
             closes = series[:t]
             if len(closes) and (t - closes.index[-1]) <= FRESH:
+                pair = self._paired(series, t)
                 out[name] = {"price": _round(closes.iloc[-1], 2),
-                             "usdt_basis_bps": _round((spot / float(closes.iloc[-1]) - 1) * 1e4, 2)}
+                             "usdt_basis_bps": _round((pair[0] / pair[1] - 1) * 1e4, 2) if pair else None}
         return out

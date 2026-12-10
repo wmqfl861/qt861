@@ -59,7 +59,7 @@ qt861 x lookup         # 把 X 关注名单里的用户名解析成账号 ID，�
 
 - `doctor` 里 Binance 返回 451 或 403，说明所在地区被 Binance 限制，需要换网络出口。
 - `collect check` 里失败的源，先看 `config/sources.yaml` 里它的 `verified` 和 `note`。CoinDesk、BlockBeats 和 CFTC 数据集在云端没能验证，以这里的结果为准。
-- 关注名单里的用户名是按记忆列的，`x lookup` 报告不存在的，在 `config/watchlists/btc_x.yaml` 里改正或删掉。
+- 关注名单里的用户名是按记忆列的，`x lookup` 报告不存在的，在 `config/watchlists/btc_x.yaml` 里改正或删掉。`x lookup` 会记下每个账号的编号（`news\x_accounts.json`），常驻调度每 7 天再查一次（每个账号约 0.010 美元）：账号改名后按旧用户名查不到帖子，也不会报错，这时日志和 `qt861 status` 里会出现 `RENAMED @旧名 -> @新名`，到关注名单里改成新名字。
 
 ## 4. 历史数据（一次性）
 
@@ -97,6 +97,8 @@ qt861 x backfill --core --start 2024-11-01 --end 2026-12-01 --yes
 ```
 
 GDELT 官方说明 DOC 2.0 接口可以检索 2017 年以来的报道；也有第三方文档说只有最近 3 个月，所以先用一天试。补采的资讯没有真实首见时间，回测按发布时间加 15 分钟算它可见。
+
+X 历史下载中途停下（达到 `--max-posts` 上限、断网或出错）后，用同样的 `--start`、`--end` 再运行一次，会从停下的地方接着下载；已经下完的部分不会再读，也不会再付费。换了起止日期就是新的下载。
 
 ## 5. 常驻运行
 
@@ -151,7 +153,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows\stop-task.ps1
 | 中文日报 | `C:\qt861-data\briefings\BTC\latest.md`，或 `qt861 ai brief` |
 | 当前的全局状态、叙事线、近期事件 | `qt861 ai state`、`qt861 ai threads`、`qt861 ai events` |
 | 某次研判模型看到了什么、回答了什么 | `qt861 ai audit --kind rolling`（加 `--input` 看输入） |
-| 日志 | `C:\qt861-data\logs\qt861.log`；程序崩溃的记录在 `run-console.log` |
+| 日志 | `C:\qt861-data\logs\qt861.log`（常驻调度）；手动运行的命令写 `qt861-cli.log`；程序崩溃的记录在 `run-console.log` |
 
 日报设置在 `config/settings.yaml` 的 `briefing`：`timezone` 让日报在 UTC 旁边显示本地时间（例如 `Asia/Shanghai`），`copy_to` 把每份日报再复制到别的文件夹（例如一个同步到手机的网盘文件夹）。
 
