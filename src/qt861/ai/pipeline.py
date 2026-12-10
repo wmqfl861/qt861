@@ -31,6 +31,7 @@ from ..store.signals import MAX_LIVE_LAG, HorizonSignal, SignalRun, SignalStore
 from .aggregate import VERSION as BOTTOM_UP_VERSION
 from .aggregate import attention_z, bottom_up
 from .cluster import Clusterer, Event, importance
+from .endpoint import Endpoint
 from .extract import Extractor, ExtractStats, available_at
 from .llm import LLMClient, LLMError
 from .synth import HORIZONS, SynthContext, Synthesizer
@@ -67,18 +68,22 @@ class ModelPlan:
     samples: int = 3
 
     @classmethod
-    def live(cls, settings: Settings) -> ModelPlan:
+    def live(cls, settings: Settings, endpoint: Endpoint | None = None) -> ModelPlan:
+        """The models of ``settings.yaml``; ``QT861_AI_MODEL`` and ``QT861_AI_EFFORT``
+        replace them for every role (see :mod:`qt861.ai.endpoint`)."""
         get = settings.get
+        endpoint = endpoint or Endpoint.from_env()
+        model, effort = endpoint.model, endpoint.effort
         return cls(
-            extract_model=get("ai.extract_model", "claude-haiku-5-5"),
-            rolling_model=get("ai.rolling_model", "claude-opus-5-5"),
-            daily_model=get("ai.daily_model", "claude-fable-5-2"),
-            threads_model=get("ai.threads_model", "claude-opus-5-5"),
-            extract_effort=get("ai.extract_effort", "low"),
-            extract_thinking_off=bool(get("ai.extract_thinking_off", True)),
-            rolling_effort=get("ai.rolling_effort", "high"),
-            daily_effort=get("ai.daily_effort", "high"),
-            threads_effort=get("ai.threads_effort", "medium"),
+            extract_model=model or get("ai.extract_model", "claude-haiku-5-5"),
+            rolling_model=model or get("ai.rolling_model", "claude-opus-5-5"),
+            daily_model=model or get("ai.daily_model", "claude-fable-5-2"),
+            threads_model=model or get("ai.threads_model", "claude-opus-5-5"),
+            extract_effort=effort or get("ai.extract_effort", "low"),
+            extract_thinking_off=bool(get("ai.extract_thinking_off", True)) and not effort,
+            rolling_effort=effort or get("ai.rolling_effort", "high"),
+            daily_effort=effort or get("ai.daily_effort", "high"),
+            threads_effort=effort or get("ai.threads_effort", "medium"),
             samples=int(get("ai.signal_samples", 3)),
         )
 

@@ -49,6 +49,27 @@ Anthropic 的凭据有两种：
 
 `.env` 不会进 git。多人共用这台电脑时，把 `C:\qt861-data` 的权限收紧到自己的账号。
 
+### 改用智谱 GLM-5.4
+
+AI 调用默认发给 Anthropic。要改用智谱的 GLM-5.4（走它兼容 Anthropic Messages 协议的接口），设下面四个环境变量，写进 `.env` 或系统的环境变量都可以：
+
+| 变量 | 值 |
+| --- | --- |
+| `QT861_AI_BASE_URL` | `https://open.bigmodel.cn/api/anthropic` |
+| `QT861_AI_API_KEY` | 智谱开放平台（open.bigmodel.cn）的 API Key |
+| `QT861_AI_MODEL` | `glm-5.4` |
+| `QT861_AI_EFFORT` | `max` |
+
+- `QT861_AI_MODEL` 替换所有角色的模型（新闻抽取、每 4 小时研判、每日研判、叙事线），`QT861_AI_EFFORT` 替换所有角色的思考等级（`low`、`medium`、`high`、`xhigh`、`max`）。不设时用 `config/settings.yaml` 里各角色自己的模型和等级。
+- GLM-5.4 总是思考，不能关掉，默认等级就是 `max`；等级是 `max` 时程序不另外发送这个参数。
+- 设了 `QT861_AI_BASE_URL` 就必须设 `QT861_AI_API_KEY`：程序不会把 Anthropic 的密钥发给其他服务。
+- 每个模型只发给自己的服务商。设了智谱的地址、模型却还是 `claude-...` 时，程序拒绝调用：智谱可能用自己的模型以 Claude 的名字回答，费用和回测的干净窗口都会算错。改完运行 `qt861 doctor`，它显示调用发往哪里、每个角色用哪个模型和等级，配置不对时打印 `AI config ERROR` 并以非零状态退出。
+- 智谱的兼容接口没有写明支持 JSON schema 约束输出，所以程序把 schema 写进系统提示词；回答外面包了代码块也能读；缺少必填内容的回答和不是 JSON 的回答一样，记为一次失败。
+- 智谱的兼容接口没有批处理：`ai extract --start` 和 `backtest replay` 自动改成逐条调用，按全价算。
+- 费用：GLM-5.4 每百万 token 输入 8 元、输出 28 元、缓存命中 2 元（2026-12-10 的价目），按 1 美元 = 6.7073 元换算后计入每日上限 `ai.daily_budget_usd`（默认 12 美元，约 80 元）。思考的 token 按输出计费，`max` 等级用得多。
+- 回测：GLM-5.4 没有公布训练数据的截止日期，程序按发布日 2026-11-23 算，所以它跑的回放都算「受污染」，结果只能当上限参考。干净窗口回放用的是 Claude 旧模型，要先去掉 `QT861_AI_BASE_URL`，改回 Anthropic。
+- 用的是 GLM Coding Plan 套餐的密钥时，先确认套餐允许编程工具以外的程序调用；按量付费的 API Key 没有这个问题。
+
 ## 3. 检查
 
 ```powershell
@@ -58,6 +79,7 @@ qt861 x lookup         # 把 X 关注名单里的用户名解析成账号 ID，�
 ```
 
 - `doctor` 把 HTTP 451 和 403 标为 `BLOCKED`，并在最后列出不能用的网站，有这类网站时以非零状态退出；429 标为 `rate limited`，是暂时的，单独列出，不影响退出状态。Binance 返回 451 或 403，说明所在地区被 Binance 限制，需要换网络出口。
+- `doctor` 显示 AI 调用发往哪里（默认 Anthropic），以及每个角色的模型和思考等级；改用其他服务时，网络检查里探测的是那个服务的地址。
 - 设了 `FRED_API_KEY` 时，`doctor` 带着密钥探测 FRED：`reachable (key accepted)` 表示密钥可用，`KEY REJECTED` 表示密钥无效（输出里不会出现密钥本身）。没设密钥时 FRED 显示 400 `asks for a key`，属正常。
 - `collect check` 里失败的源，先看 `config/sources.yaml` 里它的 `verified` 和 `note`。CoinDesk 和 SEC 诉讼公告在云端被拦（429、403），以这里的结果为准；BlockBeats 已停用。没有密钥的源（没有 `X_BEARER_TOKEN` 时的 X）显示为 `SKIP`。
 - 关注名单里的用户名是按记忆列的，`x lookup` 报告不存在的，在 `config/watchlists/btc_x.yaml` 里改正或删掉。`x lookup` 会记下每个账号的编号（`news\x_accounts.json`），常驻调度每 7 天再查一次（每个账号约 0.010 美元）：账号改名后按旧用户名查不到帖子，也不会报错，这时日志和 `qt861 status` 里会出现 `RENAMED @旧名 -> @新名`，到关注名单里改成新名字。

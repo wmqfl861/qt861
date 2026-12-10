@@ -32,6 +32,8 @@ broker:
 
 ai:
   # Model per role. Live runs use the current models. Replays name their own models.
+  # QT861_AI_MODEL and QT861_AI_EFFORT (environment) replace these for every role, e.g. to
+  # use Zhipu GLM-5.4 through QT861_AI_BASE_URL (docs/operations.md).
   extract_model: claude-haiku-5-5
   extract_effort: low
   rolling_model: claude-opus-5-5

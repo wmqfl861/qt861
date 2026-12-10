@@ -1,9 +1,12 @@
-"""The Claude models the pipeline may use: prices, training cutoffs, request options.
+"""The models the pipeline may use: prices, training cutoffs, request options.
 
-Prices are USD per million tokens (checked 2026-12-09 against the model overview).
-``training_cutoff`` is the end of the training data, which is what decides the clean
-window: a replay is free of memorised hindsight only after this date (plan, "各模型的
+Prices are USD per million tokens (Claude: checked 2026-12-09 against the model
+overview). ``training_cutoff`` is the end of the training data, which is what decides the
+clean window: a replay is free of memorised hindsight only after this date (plan, "各模型的
 干净窗口").
+
+Models of other providers are reached through their Anthropic-compatible endpoint (see
+:mod:`qt861.ai.endpoint`); ``provider`` keeps each model on its own service.
 """
 
 from __future__ import annotations
@@ -37,6 +40,13 @@ class ModelInfo:
     long_output_usd: float | None = None
     cache_write_multiplier: float = 1.25
     batch_discount: float = 0.5
+    #: Who serves the model: "anthropic", or the provider whose endpoint must be set.
+    provider: str = "anthropic"
+    #: Accepts ``output_config.format`` (a JSON schema the answer is held to). Without it
+    #: the schema goes into the system prompt and the answer is checked after parsing.
+    structured_output: bool = True
+    #: The effort the model uses when none is sent; it is not sent then.
+    default_effort: str | None = None
 
     def cost(self, input_tokens: int, output_tokens: int, cache_read: int = 0, cache_write: int = 0,
              *, batch: bool = False) -> float:
@@ -48,6 +58,9 @@ class ModelInfo:
                  + cache_write * inp * self.cache_write_multiplier) / 1e6
         return total * (self.batch_discount if batch else 1.0)
 
+
+#: Zhipu bills in CNY: converted at the central parity of 2026-12-07 (100 USD = 670.73 CNY).
+CNY_PER_USD = 6.7073
 
 MODELS: dict[str, ModelInfo] = {
     m.id: m
@@ -64,6 +77,14 @@ MODELS: dict[str, ModelInfo] = {
         ModelInfo("claude-sonnet-5", 2.0, 10.0, 0.20, date(2026, 1, 31), True, "always", False),
         ModelInfo("claude-opus-4-6", 5.0, 25.0, 0.50, date(2025, 8, 31), True, "adaptive", False),
         ModelInfo("claude-haiku-4-5", 1.0, 5.0, 0.10, date(2025, 7, 31), False, "manual", False),
+        # Zhipu GLM-5.4 (open.bigmodel.cn, Anthropic-compatible endpoint; checked 2026-12-10):
+        # 8 / 28 / 2 CNY per million input / output / cached tokens, no length tiers, no
+        # charge for cache writes. It always thinks (disabling thinking is an error) and
+        # its default effort is max. Its training cutoff is not published: the release
+        # date stands in, so every replay before it counts as contaminated.
+        ModelInfo("glm-5.4", 8 / CNY_PER_USD, 28 / CNY_PER_USD, 2 / CNY_PER_USD, date(2026, 11, 23), True,
+                  "always", False, cache_write_multiplier=1.0, batch_discount=1.0, provider="zhipu",
+                  structured_output=False, default_effort="max"),
     )
 }
 
@@ -86,7 +107,7 @@ def billing_info(model_id: str | None) -> ModelInfo:
     so it is counted at the highest listed rates, which keeps the spending caps on the
     safe side, and a warning asks for the table to be updated.
     """
-    info = MODELS.get(model_id or "")
+    info = MODELS.get(model_id or "") or MODELS.get((model_id or "").lower())
     if info is not None:
         return info
     if model_id not in _warned:

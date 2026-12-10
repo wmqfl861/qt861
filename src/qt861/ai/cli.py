@@ -20,15 +20,19 @@ LIVE = "live"
 CHECK = "check"
 
 
-def make_client(research, settings, *, run_label: str, live: bool, transport=None, budget_usd=None):
-    """The model client. Fallbacks only in live runs (``ai.live_fallbacks``), never in replays."""
+def make_client(research, settings, *, run_label: str, live: bool, transport=None, budget_usd=None,
+                endpoint=None):
+    """The model client. Fallbacks only in live runs (``ai.live_fallbacks``), never in replays.
+    The endpoint comes from the environment (:mod:`qt861.ai.endpoint`) unless given."""
+    from .endpoint import Endpoint
     from .llm import AnthropicTransport, LLMClient
 
+    endpoint = endpoint or Endpoint.from_env()
     if transport is None:
-        transport = AnthropicTransport(max_retries=int(settings.get("ai.max_retries", 4)))
+        transport = AnthropicTransport(max_retries=int(settings.get("ai.max_retries", 4)), endpoint=endpoint)
     return LLMClient(research, run_label=run_label, transport=transport,
                      allow_fallbacks=live and bool(settings.get("ai.live_fallbacks", True)),
-                     budget_usd=budget_usd)
+                     budget_usd=budget_usd, endpoint=endpoint)
 
 
 @contextmanager
@@ -86,11 +90,23 @@ def _at(ctx) -> datetime:
 # ----------------------------------------------------------------- extraction
 
 
-def estimate_extraction(items, system_chars: int, model: str, *, batch: bool) -> dict:
+def estimate_extraction(items, system_chars: int, model: str, *, batch: bool, effort: str | None = None,
+                        thinking_off: bool = True) -> dict:
     """Rough cost of extracting ``items`` (see :func:`qt861.ai.extract.estimate_cost`)."""
     from .extract import estimate_cost
 
-    return estimate_cost(items, system_chars, model, batch=batch)
+    return estimate_cost(items, system_chars, model, batch=batch, effort=effort, thinking_off=thinking_off)
+
+
+def use_batches(no_batch: bool) -> bool:
+    """Batches unless ``--no-batch``, or the endpoint has no Message Batches API."""
+    from .endpoint import Endpoint
+
+    endpoint = Endpoint.from_env()
+    if not no_batch and not endpoint.supports_batches:
+        print(f"{endpoint.host} has no batch API: direct calls at the full price")
+        return False
+    return not no_batch
 
 
 def cmd_extract(ctx) -> int:
@@ -109,17 +125,18 @@ def cmd_extract(ctx) -> int:
         end = parse_time(args.end) if args.end else utc_now()
         items = extractor.items_in_window(start, end)
         todo = [item for item, _ in extractor.select(items, ExtractStats())]
-        estimate = estimate_extraction(todo, len(load_prompt("extract").text), extractor.model,
-                                       batch=not args.no_batch)
+        batch = use_batches(args.no_batch)
+        estimate = estimate_extraction(todo, len(load_prompt("extract").text), extractor.model, batch=batch,
+                                       effort=extractor.effort, thinking_off=extractor.thinking_off)
         print(f"{len(items)} item(s) visible in the window, {len(todo)} to extract with {extractor.model}: "
               f"about {estimate['input_tokens']:,} input and {estimate['output_tokens']:,} output tokens, "
-              f"{estimate['cost_usd']:.2f} USD{' (batch, half price)' if not args.no_batch else ''}")
+              f"{estimate['cost_usd']:.2f} USD{' (batch, half price)' if batch else ''}")
         if not todo:
             return 0
         if not args.yes:
             print("dry run: add --yes to extract")
             return 0
-        stats = extractor.run_window(start, end, batch=not args.no_batch, poll_seconds=args.poll_seconds)
+        stats = extractor.run_window(start, end, batch=batch, poll_seconds=args.poll_seconds)
         print(stats.describe())
         return 1 if stats.failed else 0
 

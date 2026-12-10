@@ -137,6 +137,8 @@ def cmd_doctor(ctx: Context) -> int:
 
     import requests
 
+    from .ai.endpoint import Endpoint
+
     ok = True
     print(f"data directory:   {ctx.paths.root}")
     print(f"config directory: {ctx.config_dir}")
@@ -147,18 +149,24 @@ def cmd_doctor(ctx: Context) -> int:
     except Exception as exc:  # report every config problem, do not crash
         ok = False
         print(f"config ERROR: {exc}")
-    for key in ("ANTHROPIC_API_KEY", "X_BEARER_TOKEN", "FRED_API_KEY"):
+    endpoint = Endpoint.from_env()
+    ai_key = "ANTHROPIC_API_KEY" if endpoint.is_anthropic and not endpoint.api_key else "QT861_AI_API_KEY"
+    for key in (ai_key, "X_BEARER_TOKEN", "FRED_API_KEY"):
         state = "set" if os.environ.get(key) else "missing"
         if key == "ANTHROPIC_API_KEY" and state == "missing":
             state += " (fine if this machine is signed in with `ant auth login`)"
         print(f"{key:<18} {state}")
+    ok = doctor_ai(ctx, endpoint) and ok
     if ctx.args.offline:
         return 0 if ok else 1
     print("\nnetwork (HTTP status, or the error):")
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0 (compatible; feed-collector/0.1)"
     found: dict[str, list[str]] = {"bad": [], "limited": []}
-    for name, url in DOCTOR_HOSTS:
+    hosts = [(name, url) for name, url in DOCTOR_HOSTS if name != "Anthropic API" or endpoint.is_anthropic]
+    if not endpoint.is_anthropic:
+        hosts.append((f"AI ({endpoint.host})", f"{endpoint.base_url}/v1/messages"))
+    for name, url in hosts:
         # A host whose key is set is asked with it, to show whether the key works. The
         # key never reaches the output: only the status is printed.
         param, key_var = DOCTOR_KEYS.get(name, (None, None))
@@ -179,6 +187,25 @@ def cmd_doctor(ctx: Context) -> int:
     if found["limited"]:
         print(f"rate limited right now (usually passes; run doctor again later): {', '.join(found['limited'])}")
     return 0 if ok and not found["bad"] else 1
+
+
+def doctor_ai(ctx: Context, endpoint) -> bool:
+    """Where the model calls go and with which models; False when that cannot work."""
+    from .ai.pipeline import ModelPlan
+
+    print(f"AI: {endpoint.describe()}")
+    try:
+        plan = ModelPlan.live(ctx.settings, endpoint)
+    except Exception as exc:  # report every config problem, do not crash
+        print(f"AI config ERROR: {exc}")
+        return False
+    roles = (("extract", plan.extract_model, plan.extract_effort), ("rolling", plan.rolling_model, plan.rolling_effort),
+             ("daily", plan.daily_model, plan.daily_effort), ("threads", plan.threads_model, plan.threads_effort))
+    print("AI models: " + ", ".join(f"{role} {model} (effort {effort or '-'})" for role, model, effort in roles))
+    refusal = endpoint.refusal(plan.models())
+    if refusal:
+        print(f"AI config ERROR: {refusal}")
+    return not refusal
 
 
 def probe_verdict(status: int, location: str | None = None, *, with_key: bool = False) -> tuple[str, str]:
