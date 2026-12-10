@@ -403,3 +403,17 @@ def test_sync_instrument_isolates_failures(tmp_path):
     assert len(results) == 7
     assert json.dumps([r.describe() for r in results])
     assert timedelta(days=3) == sync.bootstrap
+
+
+def test_trades_sharing_a_millisecond_are_all_kept(tmp_path):
+    # Review: aggTrades were de-duplicated on transact_time, which drops trades of one
+    # millisecond; they are told apart by agg_trade_id.
+    key = SeriesKey("binance", "um", "aggTrades", "BTCUSDT")
+    moment = pd.Timestamp("2026-12-09 10:00:00.123", tz="UTC")
+    trades = pd.DataFrame({"agg_trade_id": [1, 2, 3, 3], "price": [100.0, 100.5, 101.0, 101.0],
+                           "quantity": [1.0, 2.0, 3.0, 3.0],
+                           "transact_time": [moment, moment, moment + pd.Timedelta(milliseconds=1),
+                                             moment + pd.Timedelta(milliseconds=1)]})
+    write_parquet(key.folder(tmp_path) / "2026-12-09.parquet", trades)
+    stored = load_series(key, tmp_path, "transact_time")
+    assert stored["agg_trade_id"].tolist() == [1, 2, 3]  # the repeated trade 3 once, both of 10:00:00.123
