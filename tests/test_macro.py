@@ -6,7 +6,10 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pytest
 
+from qt861 import cli
+from qt861.collect.base import FetchError
 from qt861.macro import calendar as cal
 from qt861.macro.cftc import (
     DELAYED_RELEASES,
@@ -19,11 +22,16 @@ from qt861.macro.cftc import (
     save_reports,
 )
 from qt861.macro.fred import (
+    EARLIEST,
+    LATEST,
     FredSeries,
+    coalesce,
     fetch_vintages,
     load_series,
     parse_observations,
     save_series,
+    series_path,
+    update_series,
 )
 
 from conftest import FakeHttp, response, ts
@@ -36,7 +44,14 @@ def test_fred_vintages_are_read_as_of(tmp_path):
         {"realtime_start": "2027-01-15", "realtime_end": "9999-12-31", "date": "2026-11-01", "value": "300.4"},
         {"realtime_start": "2026-11-12", "realtime_end": "9999-12-31", "date": "2026-10-01", "value": "299.0"},
     ]}
-    series = fetch_vintages(FakeHttp(lambda *a: response(payload)), "CPIAUCSL", api_key="k")
+
+    def handler(url, params, headers):
+        if url.endswith("/vintagedates"):
+            days = sorted({row["realtime_start"] for row in payload["observations"]})
+            return response({"count": len(days), "vintage_dates": days})
+        return response(payload)
+
+    series = fetch_vintages(FakeHttp(handler), "CPIAUCSL", api_key="k")
     # CPI has a fixed 08:30 New York release time: visible 13:35 UTC on release day.
     assert series.latest_as_of(ts("2026-12-10 13:00")) == (date(2026, 10, 1), 299.0)
     assert series.latest_as_of(ts("2026-12-10 13:40")) == (date(2026, 11, 1), 300.0)
@@ -73,6 +88,201 @@ def test_fred_default_visibility_is_next_day():
     assert series.latest_as_of(ts("2026-12-09 23:59")) is None
     assert series.latest_as_of(ts("2026-12-10 00:00")) == (date(2026, 12, 8), 3.88)
     assert math.isnan(series.history_as_of(ts("2026-12-10 00:00")).iloc[0])
+
+
+# ---------------------------------------------- FRED downloads, live run 2026-12-10
+
+KEY = "SECRETKEY123"
+LIMIT = 10  # FRED allows 2,000 vintage dates per observations request; 10 here
+DAYS = [date(2026, 1, 5) + timedelta(days=k) for k in range(25)]  # 25 vintage dates
+
+
+def _events() -> list[tuple[date, date, float | None]]:
+    """(vintage date, observation date, value; None is FRED's "." for missing)."""
+    events = [(day, day - timedelta(days=1), round(1 + k / 100, 2)) for k, day in enumerate(DAYS)]
+    obs3, obs5, obs6 = (DAYS[k] - timedelta(days=1) for k in (3, 5, 6))
+    events = [e for e in events if e[1] not in (obs5, obs6)]
+    events += [
+        (DAYS[12], obs3, 1.5), (DAYS[20], obs3, 1.03),  # revised, then revised back
+        (DAYS[5], obs5, None),  # missing from first publication on, across every window
+        (DAYS[6], obs6, None), (DAYS[15], obs6, 1.06),  # missing, filled in later
+    ]
+    return sorted(events)
+
+
+class FakeFred:
+    """ALFRED in miniature: vintage dates; observations with every row's real-time period
+    cut to the period asked for; FRED's vintage limit, counted one too many as FRED does
+    (2,000 dates were refused as "2001"); paging."""
+
+    def __init__(self, events, today: date | None = None, limit: int = LIMIT) -> None:
+        self.events = [e for e in events if today is None or e[0] <= today]
+        self.limit = limit
+
+    def rows(self, start: date = EARLIEST, end: date = LATEST) -> list[dict]:
+        by_date: dict[date, list] = {}
+        for day, obs, value in sorted(self.events):
+            by_date.setdefault(obs, []).append((day, value))
+        rows = []
+        for obs, changes in sorted(by_date.items()):
+            for k, (day, value) in enumerate(changes):
+                stop = changes[k + 1][0] - timedelta(days=1) if k + 1 < len(changes) else LATEST
+                if day <= end and stop >= start:
+                    rows.append({"realtime_start": max(day, start).isoformat(),
+                                 "realtime_end": min(stop, end).isoformat(),
+                                 "date": obs.isoformat(), "value": "." if value is None else str(value)})
+        return rows
+
+    def truth(self) -> pd.DataFrame:
+        return parse_observations({"observations": self.rows()})
+
+    def __call__(self, url, params, headers):
+        if params.get("api_key") != KEY:
+            return response({"error_code": 400, "error_message": "Bad Request.  The value for variable "
+                             "api_key is not registered."}, status=400)
+        start = date.fromisoformat(params.get("realtime_start", EARLIEST.isoformat()))
+        end = date.fromisoformat(params.get("realtime_end", LATEST.isoformat()))
+        limit, offset = int(params.get("limit", 100000)), int(params.get("offset", 0))
+        inside = sorted({day for day, _, _ in self.events if start <= day <= end})
+        if url.endswith("/vintagedates"):
+            return response({"count": len(inside), "offset": offset, "limit": limit,
+                             "vintage_dates": [d.isoformat() for d in inside[offset:offset + limit]]})
+        if len(inside) + 1 > self.limit:
+            return response({"error_code": 400, "error_message": (
+                f"Bad Request.  There are {len(inside) + 1} vintage dates in the specified real-time "
+                f"period: {start} to {end}.  This exceeds the maximum number of vintage dates allowed "
+                f"for this file type ({self.limit}).")}, status=400)
+        rows = self.rows(start, end)
+        return response({"count": len(rows), "offset": offset, "limit": limit,
+                         "observations": rows[offset:offset + limit]})
+
+
+def _same(frame: pd.DataFrame, truth: pd.DataFrame) -> None:
+    order = ["date", "realtime_start"]
+    pd.testing.assert_frame_equal(frame.sort_values(order).reset_index(drop=True),
+                                  truth.sort_values(order).reset_index(drop=True))
+
+
+def _observation_windows(http) -> list[tuple[str, str]]:
+    return [(p["realtime_start"], p["realtime_end"]) for url, p, _ in http.calls
+            if url.endswith("/observations")]
+
+
+def test_fred_downloads_in_windows_below_the_vintage_limit():
+    # DFF has 5,182 vintage dates. FRED refuses an observations request whose real-time
+    # period holds more than 2,000, so `macro fred` stored nothing.
+    fred = FakeFred(_events())
+    with pytest.raises(FetchError, match=r"FRED HTTP 400 for DFF: Bad Request\. There are 26 vintage dates"):
+        fetch_vintages(FakeHttp(fred), "DFF", api_key=KEY, window=100)
+    http = FakeHttp(fred)
+    series = fetch_vintages(http, "DFF", api_key=KEY, window=LIMIT - 1)
+    # Each window ends the day before the next one's first vintage date; the last is open.
+    assert _observation_windows(http) == [
+        ("2026-01-05", "2026-01-13"), ("2026-01-14", "2026-01-22"), ("2026-01-23", "9999-12-31")]
+    # FRED cut every row at the window edges; merged again, the rows are exactly the ones
+    # one request without a limit would have returned: one row per value and period.
+    _same(series.frame, fred.truth())
+    obs3 = series.frame[series.frame["date"] == date(2026, 1, 7)]
+    assert obs3["value"].tolist() == [1.03, 1.5, 1.03]  # same value, periods apart: kept apart
+    assert len(series.frame[series.frame["date"] == date(2026, 1, 9)]) == 1  # missing all along
+
+
+def test_fred_coalesce_merges_only_touching_rows_of_one_value():
+    frame = parse_observations({"observations": [
+        {"date": "2026-01-01", "value": "1.0", "realtime_start": "2026-01-02", "realtime_end": "2026-01-09"},
+        {"date": "2026-01-01", "value": "1.0", "realtime_start": "2026-01-10", "realtime_end": "9999-12-31"},
+        {"date": "2026-01-02", "value": ".", "realtime_start": "2026-01-03", "realtime_end": "2026-01-09"},
+        {"date": "2026-01-02", "value": ".", "realtime_start": "2026-01-10", "realtime_end": "2026-01-19"},
+        {"date": "2026-01-02", "value": "2.0", "realtime_start": "2026-01-20", "realtime_end": "9999-12-31"},
+        {"date": "2026-01-03", "value": "3.0", "realtime_start": "2026-01-04", "realtime_end": "2026-01-05"},
+        {"date": "2026-01-03", "value": "3.0", "realtime_start": "2026-01-08", "realtime_end": "9999-12-31"},
+    ]})
+    merged = coalesce(frame)
+    assert [(str(r.date), str(r.realtime_start), str(r.realtime_end)) for r in merged.itertuples()] == [
+        ("2026-01-01", "2026-01-02", "9999-12-31"),
+        ("2026-01-02", "2026-01-03", "2026-01-19"), ("2026-01-02", "2026-01-20", "9999-12-31"),
+        ("2026-01-03", "2026-01-04", "2026-01-05"), ("2026-01-03", "2026-01-08", "9999-12-31"),
+    ]
+    assert math.isnan(merged["value"].iloc[1]) and merged["value"].iloc[2] == 2.0
+
+
+def test_fred_update_reads_from_the_newest_stored_vintage_on(tmp_path):
+    first = update_series(FakeHttp(FakeFred(_events(), today=DAYS[14])), tmp_path, "DFF", KEY, window=LIMIT - 1)
+    assert not first.incremental and first.newest_vintage == DAYS[14]
+    later = FakeFred(_events())  # ten more vintages, a value filled in and a revision
+    http = FakeHttp(later)
+    update = update_series(http, tmp_path, "DFF", KEY, window=LIMIT - 1)
+    assert update.incremental and update.newest_vintage == DAYS[24] and "(update)" in update.describe()
+    # Nothing before the newest stored vintage is asked for again.
+    assert {p["realtime_start"] for _, p, _ in http.calls} == {"2026-01-19", "2026-01-28"}
+    assert _observation_windows(http) == [("2026-01-19", "2026-01-27"), ("2026-01-28", "9999-12-31")]
+    _same(load_series(tmp_path, "DFF").frame, later.truth())
+    # Nothing new: the stored rows stay as they are. --full reads everything again.
+    again = update_series(FakeHttp(later), tmp_path, "DFF", KEY, window=LIMIT - 1)
+    assert again.rows == update.rows
+    _same(load_series(tmp_path, "DFF").frame, later.truth())
+    full = update_series(FakeHttp(later), tmp_path, "DFF", KEY, window=LIMIT - 1, full=True)
+    assert not full.incremental
+    _same(load_series(tmp_path, "DFF").frame, later.truth())
+
+
+def test_fred_errors_say_why_without_the_key():
+    with pytest.raises(FetchError, match="FRED HTTP 400 for DFF: Bad Request. The value for variable api_key "
+                                         "is not registered."):
+        fetch_vintages(FakeHttp(FakeFred(_events())), "DFF", api_key="WRONGKEY")
+
+    def echo(url, params, headers):  # an error page that repeats the request, key and all
+        return response(f"<html>Internal error for {url}?series_id=DFF&api_key={params['api_key']}</html>",
+                        status=500)
+
+    with pytest.raises(FetchError, match="FRED HTTP 500 for DFF") as failure:
+        fetch_vintages(FakeHttp(echo), "DFF", api_key=KEY)
+    assert KEY not in str(failure.value)
+
+
+def _fred_with_one_series_missing(url, params, headers):
+    if params.get("series_id") == "DFF":
+        return response({"error_code": 400, "error_message": "Bad Request.  The series does not exist."},
+                        status=400)
+    return FakeFred(_events()[:5])(url, params, headers)
+
+
+def test_macro_fred_keeps_going_when_one_series_fails(tmp_path, monkeypatch, capsys):
+    # The first failure stopped the command: DFF failed first, so nothing was stored.
+    data = ["--data", str(tmp_path / "data")]
+    assert cli.main([*data, "init"]) == 0
+    monkeypatch.setattr(cli.Context, "http", lambda self: FakeHttp(_fred_with_one_series_missing))
+    monkeypatch.delenv("FRED_API_KEY", raising=False)
+    assert cli.main([*data, "macro", "fred"]) == 1
+    assert "FRED_API_KEY is not set" in capsys.readouterr().out
+    monkeypatch.setenv("FRED_API_KEY", KEY)
+    assert cli.main([*data, "macro", "fred", "--series", "DFF", "CPIAUCSL", "UNRATE"]) == 1
+    out = capsys.readouterr().out
+    assert "DFF        FAILED: FRED HTTP 400 for DFF: Bad Request. The series does not exist." in out
+    assert "1 of 3 series failed: DFF" in out and KEY not in out
+    for series_id in ("CPIAUCSL", "UNRATE"):
+        assert series_path(tmp_path / "data" / "macro", series_id).is_file()
+    assert not series_path(tmp_path / "data" / "macro", "DFF").exists()
+
+
+def test_fred_job_updates_every_series_and_names_the_failures(tmp_path, monkeypatch, capsys):
+    # The fred job stopped at the first failure too, so every series after DFF in
+    # alphabetical order was never updated.
+    def handler(url, params, headers):
+        if "stlouisfed" in url:
+            return _fred_with_one_series_missing(url, params, headers)
+        return response([])  # CFTC
+
+    data = ["--data", str(tmp_path / "data")]
+    assert cli.main([*data, "init"]) == 0
+    monkeypatch.setenv("FRED_API_KEY", KEY)
+    monkeypatch.setattr(cli.Context, "http", lambda self: FakeHttp(handler))
+    assert cli.main([*data, "run", "--once", "--no-news", "--no-market", "--no-ai", "--no-model"]) == 1
+    assert cli.main([*data, "status"]) == 1
+    fred_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("fred "))
+    assert "FAILED" in fred_line and "failed: DFF (HTTP 400); 10/11 series updated" in fred_line
+    stored = sorted(p.stem for p in (tmp_path / "data" / "macro" / "fred").glob("*.parquet"))
+    assert len(stored) == 10 and "DFF" not in stored
 
 
 def test_cftc_release_alignment():

@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+from ..ai.endpoint import Endpoint
 from ..ai.extract import Extractor, ExtractStats
 from ..ai.models import clean_after, model_info
 from ..ai.pipeline import ModelPlan, Pipeline
@@ -191,6 +192,11 @@ class Replay:
         self.models = ModelPlan.clean_window(settings) if spec.model_set == "clean" else ModelPlan.live(settings)
         for model in self.models.models():
             model_info(model)  # unknown models fail here, before any spending
+        if transport is None:
+            # A model sent to another provider's endpoint could be answered by another model.
+            refusal = Endpoint.from_env().refusal(self.models.models())
+            if refusal:
+                raise ReplayError(f"cannot replay with {', '.join(sorted(self.models.models()))}: {refusal}")
         self.clean_after = clean_after(*self.models.models())
         self.folder = replay_dir(paths, spec.label)
         self.backfill_delay = timedelta(minutes=float(settings.get("replay.backfill_delay_minutes", 15)))
@@ -230,7 +236,8 @@ class Replay:
         from ..ai.cli import estimate_extraction
 
         extraction = estimate_extraction(todo, len(load_prompt("extract").text), self.models.extract_model,
-                                         batch=self.spec.batch)
+                                         batch=self.spec.batch, effort=self.models.extract_effort,
+                                         thinking_off=self.models.extract_thinking_off)
         counts = {kind: 0 for kind in KINDS}
         rebuilds = 0
         weekday = int(self.settings.get("ai.rebuild_weekday", 6))

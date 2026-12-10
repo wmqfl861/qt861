@@ -9,6 +9,7 @@ from ..clock import utc_now
 
 
 def _spec(ctx):
+    from ..ai.cli import use_batches
     from ..cli import parse_time
     from .replay import ReplaySpec
 
@@ -20,7 +21,7 @@ def _spec(ctx):
     return ReplaySpec(
         label=args.label, start=start, end=end, kinds=tuple(args.kinds.split(",")), model_set=args.models,
         exclude_sources=tuple(args.exclude_source or ()), x_accounts=args.x_accounts, warmup_days=args.warmup_days,
-        batch=not args.no_batch, budget_usd=args.budget, allow_contaminated=args.allow_contaminated,
+        batch=use_batches(args.no_batch), budget_usd=args.budget, allow_contaminated=args.allow_contaminated,
     )
 
 

@@ -59,6 +59,14 @@ def response(body, status: int = 200, headers: dict | None = None, url: str = "h
     return HttpResponse(status, headers or {}, body, url)
 
 
+@pytest.fixture(autouse=True)
+def _no_ai_endpoint_from_the_environment(monkeypatch):
+    """Tests run with the default endpoint (Anthropic), even on a machine whose
+    environment points the model calls elsewhere."""
+    for name in ("QT861_AI_BASE_URL", "QT861_AI_API_KEY", "QT861_AI_MODEL", "QT861_AI_EFFORT"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def clock():
     return Clock(ts("2026-12-09 10:00"))

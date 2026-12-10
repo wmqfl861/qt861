@@ -34,6 +34,7 @@ from ..clock import opt_iso, to_iso, utc_now
 from ..store.news_db import ItemVersion, NewsStore, SourceRecord
 from ..store.research_db import ResearchStore
 from .llm import LLMClient, LLMError, LLMRefusal, LLMRequest, clamp
+from .models import model_info
 from .prompts import load_prompt
 from .schemas import CLAIM_TYPES, EVENT_TYPES, IMPACT_HORIZONS, extract_schema
 
@@ -159,12 +160,16 @@ def build_request(item: ItemVersion, source: SourceRecord | None, instruments: S
         lines.append(f"URL: {_untrusted(item.url)[:500]}")
     lines += ["</metadata>", "", "<article>", f"Title: {_untrusted(item.title)}", "", "Text:",
               _untrusted(text) or "(no text beyond the title)", "</article>"]
-    return LLMRequest(
+    request = LLMRequest(
         purpose="extract", model=model, prompt_version=prompt.version, system=prompt.text,
         user="\n".join(lines), schema=extract_schema([i.code for i in instruments]),
-        effort=effort, max_tokens=2048 if thinking_off else 8192, thinking_off=thinking_off,
-        custom_id=f"iv{item.item_version_id}",
+        effort=effort, max_tokens=8192, thinking_off=thinking_off, custom_id=f"iv{item.item_version_id}",
     )
+    if not request.thinks and thinking_off:
+        request.max_tokens = 2048
+    elif request.thinks and (effort or model_info(model).default_effort) in ("xhigh", "max"):
+        request.max_tokens = 32_000  # room for deep thinking before the short answer
+    return request
 
 
 def to_row(item: ItemVersion, data: dict, *, model: str, prompt_version: str, created_at: datetime,
@@ -201,16 +206,23 @@ def refusal_row(item: ItemVersion, *, model: str, prompt_version: str, created_a
                   backfill_delay=backfill_delay, codes=()) | {"raw_json": json.dumps({"declined": True})}
 
 
-def estimate_cost(items: Sequence[ItemVersion], system_chars: int, model: str, *, batch: bool) -> dict:
-    """Rough cost of extracting ``items`` (about 3 characters per token, 350 output tokens)."""
-    from .models import model_info
+#: Rough thinking tokens per extraction by effort, added when the model thinks.
+THINKING_TOKENS = {None: 1000, "low": 300, "medium": 800, "high": 1500, "xhigh": 3000, "max": 4000}
 
+
+def estimate_cost(items: Sequence[ItemVersion], system_chars: int, model: str, *, batch: bool,
+                  effort: str | None = None, thinking_off: bool = True) -> dict:
+    """Rough cost of extracting ``items``: about 3 characters per token, 350 output tokens,
+    plus the thinking (:data:`THINKING_TOKENS`) of a model that thinks."""
     if not items:
         return {"items": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
     sizes = [len(i.title) + min(len(i.text), MAX_TEXT_CHARS) + 300 for i in items]
     per_item_in = (system_chars + statistics.fmean(sizes)) / 3.0
     input_tokens = int(per_item_in * len(items))
-    output_tokens = 350 * len(items)
+    probe = LLMRequest(purpose="extract", model=model, prompt_version="", system="", user="", schema={},
+                       effort=effort, thinking_off=thinking_off)
+    depth = effort or model_info(model).default_effort
+    output_tokens = (350 + (THINKING_TOKENS.get(depth, 1000) if probe.thinks else 0)) * len(items)
     info = model_info(model)
     return {"items": len(items), "input_tokens": input_tokens, "output_tokens": output_tokens,
             "cost_usd": round(info.cost(input_tokens, output_tokens, batch=batch), 4)}
@@ -401,7 +413,8 @@ class Extractor:
         return self.news.versions_in_window(start, end, backfill_delay=self.backfill_delay)
 
     def estimate(self, items: Sequence[ItemVersion], *, batch: bool) -> dict:
-        return estimate_cost(items, len(load_prompt("extract").text), self.model, batch=batch)
+        return estimate_cost(items, len(load_prompt("extract").text), self.model, batch=batch, effort=self.effort,
+                             thinking_off=self.thinking_off)
 
     def run_window(self, start: datetime, end: datetime, *, batch: bool = True,
                    poll_seconds: float = 60, max_wait_hours: float = 26,

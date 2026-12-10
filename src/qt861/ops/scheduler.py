@@ -256,15 +256,27 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
             return report.describe()
 
         def fred(_due: datetime) -> str:
-            from ..macro.fred import fetch_vintages, save_series
+            from ..collect.base import FetchError
+            from ..macro.fred import update_series
 
             if not os.environ.get("FRED_API_KEY"):
                 return "skipped: FRED_API_KEY is not set"
             http = ctx.http()
             series = sorted({s for i in instruments for s in i.fred_series})
+            failed = []
             for series_id in series:
-                save_series(ctx.paths.macro, fetch_vintages(http, series_id))
-            return f"{len(series)} series"
+                try:
+                    update_series(http, ctx.paths.macro, series_id)
+                except Exception as exc:  # report and continue with the next series
+                    if isinstance(exc, FetchError):
+                        logger.warning("fred %s failed: %s", series_id, exc)
+                    else:
+                        logger.exception("fred %s failed", series_id)
+                    failed.append(f"{series_id} ({_brief(str(exc))})")
+            text = f"{len(series) - len(failed)}/{len(series)} series updated"
+            if failed:
+                raise JobFailed(f"failed: {', '.join(failed)}; {text}")
+            return text
 
         def cftc(_due: datetime) -> str:
             from ..macro.cftc import DEFAULT_DATASET, fetch_reports, save_reports

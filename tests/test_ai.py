@@ -876,3 +876,169 @@ def test_latest_slot_follows_the_schedule():
     assert latest_slot("rolling", settings, ts("2026-12-09 08:00")) == ts("2026-12-09 08:00")
     assert latest_slot("daily", settings, ts("2026-12-09 00:05")) == ts("2026-12-08 00:10")
     assert latest_slot("daily", settings, ts("2026-12-09 00:30")) == ts("2026-12-09 00:10")
+
+
+# ------------------------------------------- another provider: Zhipu GLM-5.4
+
+ZHIPU = {"QT861_AI_BASE_URL": "https://open.bigmodel.cn/api/anthropic/", "QT861_AI_API_KEY": "ZKEY123",
+         "QT861_AI_MODEL": "glm-5.4", "QT861_AI_EFFORT": "MAX"}
+
+
+def _zhipu():
+    from qt861.ai.endpoint import Endpoint
+
+    return Endpoint.from_env(ZHIPU)
+
+
+def test_environment_points_every_role_at_glm():
+    endpoint = _zhipu()
+    assert endpoint.base_url == "https://open.bigmodel.cn/api/anthropic" and endpoint.effort == "max"
+    assert not endpoint.is_anthropic and not endpoint.supports_batches and endpoint.problems() == []
+    plan = ModelPlan.live(load_settings(REPO_ROOT / "config"), endpoint)
+    assert plan.models() == {"glm-5.4"}
+    assert {plan.extract_effort, plan.rolling_effort, plan.daily_effort, plan.threads_effort} == {"max"}
+    assert plan.extract_thinking_off is False
+    # Unset: the per-role models of settings.yaml, unchanged.
+    from qt861.ai.endpoint import Endpoint
+
+    assert ModelPlan.live(load_settings(REPO_ROOT / "config"), Endpoint.from_env({})).rolling_model == "claude-opus-5-5"
+
+
+def test_glm_requests_carry_the_schema_in_the_prompt():
+    glm = _request("glm-5.4", effort="max", max_tokens=32000).params()
+    # Thinking always on (switching it off is an error), max is its default effort, and the
+    # endpoint does not document output_config.format: none of the three is sent.
+    assert "thinking" not in glm and "output_config" not in glm
+    system = glm["system"][0]["text"]
+    assert system.startswith("sys\n\nAnswer with a single JSON object") and json.dumps(SCHEMA, separators=(",", ":")) in system
+    assert _request("glm-5.4", effort="high").params()["output_config"] == {"effort": "high"}
+    assert "thinking" not in _request("glm-5.4", effort="low", thinking_off=True).params()
+    # Claude requests are unchanged.
+    opus = _request("claude-opus-5-5", effort="max").params()
+    assert opus["system"][0]["text"] == "sys" and opus["output_config"]["format"]["schema"] == SCHEMA
+    # Deep thinking counts against max_tokens: the extraction makes room for it.
+    from qt861.ai.extract import build_request, estimate_cost
+
+    item = NS(item_version_id=1, source_id="s", published_at=None, author=None, url=None, title="t", text="x")
+    instruments = [NS(code="BTC", name="Bitcoin")]
+    assert build_request(item, None, instruments, model="glm-5.4", effort="max", thinking_off=False).max_tokens == 32000
+    assert build_request(item, None, instruments, model="claude-haiku-5-5", effort="low", thinking_off=True).max_tokens == 2048
+    assert build_request(item, None, instruments, model="claude-haiku-5-5", effort="max", thinking_off=True).max_tokens == 32000
+    assert build_request(item, None, instruments, model="claude-haiku-4-5", effort=None, thinking_off=False).max_tokens == 8192
+    # ... and the estimate counts the thinking.
+    assert estimate_cost([item], 100, "glm-5.4", batch=False, effort="max")["output_tokens"] == 350 + 4000
+    assert estimate_cost([item], 100, "claude-haiku-5-5", batch=False, effort="low")["output_tokens"] == 350
+
+
+def test_each_model_goes_to_its_own_provider(tmp_path):
+    from qt861.ai.endpoint import Endpoint
+
+    zhipu, anthropic_default = _zhipu(), Endpoint.from_env({})
+    assert "QT861_AI_MODEL" in zhipu.refusal(["claude-opus-5-5"]) and zhipu.refusal(["glm-5.4"]) is None
+    assert "served by zhipu" in anthropic_default.refusal(["glm-5.4"])
+    assert anthropic_default.refusal(["claude-opus-5-5"]) is None
+    no_key = Endpoint.from_env({**ZHIPU, "QT861_AI_API_KEY": ""})
+    assert any("QT861_AI_API_KEY is not set" in p for p in no_key.problems())
+    assert any("QT861_AI_EFFORT" in p for p in Endpoint.from_env({**ZHIPU, "QT861_AI_EFFORT": "maximum"}).problems())
+    assert any("https://" in p for p in Endpoint.from_env({**ZHIPU, "QT861_AI_BASE_URL": "http://x.cn"}).problems())
+    # The client refuses before anything is sent: a Claude name sent to another service
+    # may be answered by one of its own models; that service has no batch API either.
+    research = ResearchStore(tmp_path / "r.db")
+    transport = FakeTransport(lambda p: message({"x": 1}, model="glm-5.4"))
+    llm = LLMClient(research, run_label="live", transport=transport, endpoint=zhipu, allow_fallbacks=True)
+    with pytest.raises(LLMError, match="is a Claude model") as refused:
+        llm.call(_request("claude-opus-5-5"))
+    assert refused.value.kind == "systemic" and transport.sent == []
+    with pytest.raises(LLMError, match="no Message Batches API"):
+        llm.submit_batch([_request("glm-5.4", custom_id="a")])
+    assert transport.batches == {}
+    assert llm.call(_request("glm-5.4")).data == {"x": 1}
+    assert transport.sent[-1][1] is False  # no Anthropic fallbacks for GLM
+
+
+def test_glm_answers_are_read_checked_and_billed(tmp_path):
+    from qt861.ai.models import CNY_PER_USD
+
+    research = ResearchStore(tmp_path / "r.db")
+    answers = iter([
+        message('```json\n{"x": 2}\n```', model="GLM-5.4", inp=1000, out=100),
+        message('Here is the result:\n{"x": 3}', model="glm-5.4-1210", inp=1000, out=100),
+        message('{"y": 1}', model="glm-5.4"),
+        message("I cannot answer in JSON.", model="glm-5.4"),
+    ])
+    llm = LLMClient(research, run_label="live", transport=FakeTransport(lambda p: next(answers)), endpoint=_zhipu())
+    first = llm.call(_request("glm-5.4"))
+    assert first.data == {"x": 2}
+    assert first.cost_usd == pytest.approx((1000 * 8 + 100 * 28) / CNY_PER_USD / 1e6)
+    # A name the table does not know, with no fallback possible: billed as glm-5.4.
+    assert llm.call(_request("glm-5.4")).cost_usd == pytest.approx(first.cost_usd)
+    with pytest.raises(LLMError, match="answer lacks x"):
+        llm.call(_request("glm-5.4"))
+    with pytest.raises(LLMError, match="not JSON"):
+        llm.call(_request("glm-5.4"))
+    with sqlite3.connect(tmp_path / "r.db") as conn:
+        rows = conn.execute("SELECT ok, error FROM llm_calls ORDER BY call_id").fetchall()
+    assert rows[:3] == [(1, None), (1, None), (0, "answer lacks x")]
+    assert rows[3][1].startswith("invalid JSON")
+    # A list the task says to leave empty may be left out; it is filled in.
+    from qt861.ai.llm import complete_answer
+    from qt861.ai.schemas import synth_schema
+
+    sample = {k: 0.1 for k in ("bias_1d", "bias_1w", "bias_1m", "conviction_1d", "conviction_1w", "conviction_1m",
+                               "event_risk", "novelty", "dispersion")} | {"regime": "calm", "rationale": "r"}
+    assert complete_answer(sample, synth_schema()) == []
+    assert sample["section_updates"] == [] and sample["watch_next"] == []
+    assert complete_answer(["x"], SCHEMA) == ["a JSON object"]
+
+
+def test_transport_sends_only_the_endpoints_key(monkeypatch):
+    import anthropic
+
+    from qt861.ai.llm import AnthropicTransport
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ANTHROPICKEY")
+    client = AnthropicTransport(endpoint=_zhipu()).client
+    request = client._build_request(anthropic._models.FinalRequestOptions.construct(
+        method="post", url="/v1/messages", json_data={}))
+    assert str(request.url) == "https://open.bigmodel.cn/api/anthropic/v1/messages"
+    assert request.headers["authorization"] == "Bearer ZKEY123" and request.headers["x-api-key"] == "ZKEY123"
+    assert "ANTHROPICKEY" not in str(request.headers)
+    from qt861.ai.endpoint import Endpoint
+
+    keyless = AnthropicTransport(endpoint=Endpoint.from_env({**ZHIPU, "QT861_AI_API_KEY": ""}))
+    with pytest.raises(RuntimeError, match="QT861_AI_API_KEY"):
+        assert keyless.client is None
+
+
+def test_doctor_and_batch_commands_follow_the_endpoint(tmp_path, monkeypatch, capsys):
+    import requests
+
+    class Answer:
+        headers: dict = {}
+        status_code = 200
+
+    probed = []
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: probed.append(url) or Answer())
+    data = ["--data", str(tmp_path / "data")]
+    assert cli.main([*data, "init"]) == 0
+    for name, value in ZHIPU.items():
+        monkeypatch.setenv(name, value)
+    assert cli.main([*data, "doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "AI: model calls go to https://open.bigmodel.cn/api/anthropic" in out
+    assert "extract glm-5.4 (effort max), rolling glm-5.4 (effort max)" in out
+    assert "QT861_AI_API_KEY   set" in out and "ZKEY123" not in out
+    assert "  AI (open.bigmodel.cn)" in out and "Anthropic API" not in out
+    assert "https://open.bigmodel.cn/api/anthropic/v1/messages" in probed
+    # The base URL alone would send Claude model names to Zhipu.
+    monkeypatch.delenv("QT861_AI_MODEL")
+    assert cli.main([*data, "doctor", "--offline"]) == 1
+    assert "AI config ERROR: claude-" in capsys.readouterr().out
+    # Replays with the clean-window Claude models need Anthropic's endpoint.
+    with pytest.raises(SystemExit, match="cannot replay with claude-haiku-4-5, claude-opus-4-6"):
+        cli.main([*data, "backtest", "replay", "--label", "glm", "--start", "2025-09-01", "--end", "2025-09-10"])
+    from qt861.ai.cli import use_batches
+
+    assert use_batches(False) is False and "no batch API" in capsys.readouterr().out
+    monkeypatch.delenv("QT861_AI_BASE_URL")
+    assert use_batches(False) is True
