@@ -35,6 +35,12 @@ logger = logging.getLogger("qt861.run")
 CATCH_UP = timedelta(minutes=50)
 
 
+class JobFailed(RuntimeError):
+    """A job that ran and found a failure it can name (a source down, an import or a
+    decision that failed): logged in one line. Unexpected errors keep their traceback;
+    a feed that stays blocked must not fill the log with one every minute."""
+
+
 def next_aligned(after: datetime, every: timedelta, offset: timedelta = timedelta(0)) -> datetime:
     """The first ``k * every + offset`` (from midnight UTC) strictly after ``after``."""
     midnight = after.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -167,6 +173,9 @@ class Lane(threading.Thread):
             summary = job.fn(due)
             ok, error = True, None
             logger.info("%s: %s", job.name, summary or "done")
+        except JobFailed as exc:
+            ok, summary, error = False, None, redact(str(exc))[:500]
+            logger.error("%s failed: %s", job.name, error)
         except Exception as exc:  # one job failing never stops the lane
             # Error text goes to the log, status/run.json and the backups: no keys in it.
             ok, summary, error = False, None, redact(f"{type(exc).__name__}: {exc}")[:500]
@@ -233,7 +242,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
                                    market_dir=ctx.paths.market, broker_folder=ctx.paths.imports / "broker",
                                    broker=get("broker.name", "mt5"), live=True, archive=True)
             if report.failed and not report.files:
-                raise RuntimeError(report.describe()[:500])
+                raise JobFailed(report.describe()[:500])
             return report.describe()
 
         def broker(_due: datetime) -> str:
@@ -338,7 +347,7 @@ def build_jobs(ctx, plan: Plan) -> list[Job]:
                 failed = [r for r in results if not r.ok]
                 text = "; ".join(r.describe() for r in results)
                 if failed:
-                    raise RuntimeError(text[:500])
+                    raise JobFailed(text[:500])
                 return text
             return run
 
@@ -428,7 +437,7 @@ def _sync_summary(results) -> str:
         text += "; " + "; ".join(notes)
     if failed:
         names = ", ".join(f"{r.series} ({_brief(r.error)})" for r in failed)
-        raise RuntimeError(f"failed: {names}; {text}")
+        raise JobFailed(f"failed: {names}; {text}")
     return text
 
 
@@ -446,7 +455,7 @@ def _news_once(ctx) -> Callable[[datetime], str]:
                 f"{sum(o.stats.n_new for o in outcomes)} new items")
         if failed:
             names = ", ".join(f"{o.source_id} ({_brief(o.error or '')})" for o in failed)
-            raise RuntimeError(f"failed: {names}; {text}")
+            raise JobFailed(f"failed: {names}; {text}")
         return text
 
     return run
@@ -462,5 +471,5 @@ def _news_lane(ctx, stop: threading.Event, status: StatusFile) -> None:
         runner.run_forever(tick_seconds=5.0, stop=stop.is_set)
 
 
-__all__ = ["CATCH_UP", "Job", "Lane", "Plan", "StatusFile", "build_jobs", "last_aligned", "next_aligned",
+__all__ = ["CATCH_UP", "Job", "JobFailed", "Lane", "Plan", "StatusFile", "build_jobs", "last_aligned", "next_aligned",
            "run_all"]

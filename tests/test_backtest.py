@@ -454,6 +454,35 @@ def test_lane_runs_due_jobs_and_survives_failures(tmp_path, caplog):
     assert "boom" in caplog.text and "SECRETKEY1" not in caplog.text
 
 
+def test_a_named_job_failure_is_logged_in_one_line(tmp_path, caplog):
+    # Re-run on real data: with Binance blocked, every market_sync run logged a full
+    # traceback, one a minute around the clock. Unexpected errors keep theirs.
+    from qt861.ops.scheduler import JobFailed
+
+    clock = Clock(ts("2026-12-09 10:00"))
+
+    def named(due):
+        raise JobFailed("failed: binance spot klines (HTTP 451); 2/3 series updated")
+
+    def unexpected(due):
+        raise KeyError("close")
+
+    status = StatusFile(tmp_path / "run.json", now=clock)
+    jobs = [Job("named", "x", named, timedelta(minutes=1)), Job("unexpected", "x", unexpected, timedelta(minutes=1))]
+    lane = Lane("x", jobs, threading.Event(), status, now=clock, max_wait=0.0)
+    for job in jobs:
+        lane.due[job.name] = job.first_due(clock())
+    with caplog.at_level("ERROR"):
+        assert lane.step().name == "named" and lane.step().name == "unexpected"
+    messages = [record.getMessage() for record in caplog.records]
+    assert "named failed: failed: binance spot klines (HTTP 451); 2/3 series updated" in messages
+    assert not any(m.startswith("named failed") and "Traceback" in m for m in messages)
+    assert any(m.startswith("unexpected failed") and "Traceback" in m for m in messages)
+    payload = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
+    assert payload["jobs"]["named"]["last_error"] == "failed: binance spot klines (HTTP 451); 2/3 series updated"
+    assert payload["jobs"]["unexpected"]["last_error"].startswith("KeyError")
+
+
 def test_run_once_and_status_commands(tmp_path, capsys):
     data = ["--data", str(tmp_path / "data")]
     assert cli.main([*data, "init"]) == 0

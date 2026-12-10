@@ -155,40 +155,42 @@ def cmd_doctor(ctx: Context) -> int:
     print("\nnetwork (HTTP status, or the error):")
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0 (compatible; feed-collector/0.1)"
-    problems = []
+    found: dict[str, list[str]] = {"bad": [], "limited": []}
     for name, url in DOCTOR_HOSTS:
         try:
             # Not following redirects: the answer of this host is what counts.
             response = session.get(url, timeout=10, stream=True, allow_redirects=False)
-            verdict, good = probe_verdict(response.status_code, response.headers.get("Location"))
+            verdict, state = probe_verdict(response.status_code, response.headers.get("Location"))
             print(f"  {name:<28} {response.status_code:>4}  {verdict}")
         except requests.RequestException as exc:
-            good = False
+            state = "bad"
             print(f"  {name:<28} FAIL  {type(exc).__name__}")
-        if not good:
-            problems.append(name)
-    if problems:
-        print(f"\nnot usable from here: {', '.join(problems)}")
-    return 0 if ok and not problems else 1
+        found.setdefault(state, []).append(name)
+    if found["bad"]:
+        print(f"\nnot usable from here: {', '.join(found['bad'])}")
+    if found["limited"]:
+        print(f"rate limited right now (usually passes; run doctor again later): {', '.join(found['limited'])}")
+    return 0 if ok and not found["bad"] else 1
 
 
-def probe_verdict(status: int, location: str | None = None) -> tuple[str, bool]:
-    """What a doctor probe's HTTP status means, and whether the host is usable."""
+def probe_verdict(status: int, location: str | None = None) -> tuple[str, str]:
+    """What a doctor probe's HTTP status means, and the host's state: ``ok``,
+    ``limited`` (rate limited: passes) or ``bad`` (blocked, failing)."""
     from urllib.parse import urlsplit
 
     if status in (451, 403):
         # Binance answers 451 to restricted regions; 403 is a regional, firewall or bot block.
-        return f"BLOCKED (HTTP {status}: restricted location or refused)", False
+        return f"BLOCKED (HTTP {status}: restricted location or refused)", "bad"
     if status == 429:
-        return "rate limited (try again later)", False
+        return "rate limited (try again later)", "limited"
     if status >= 500:
-        return "server error", False
+        return "server error", "bad"
     if 300 <= status < 400:
         target = urlsplit(location or "").hostname
-        return (f"reachable (redirects to {target})" if target else "reachable (redirects)"), True
+        return (f"reachable (redirects to {target})" if target else "reachable (redirects)"), "ok"
     if status in (400, 401):
-        return "reachable (asks for a key)", True
-    return "reachable", True
+        return "reachable (asks for a key)", "ok"
+    return "reachable", "ok"
 
 
 # --------------------------------------------------------------------- collect

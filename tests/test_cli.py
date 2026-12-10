@@ -150,13 +150,15 @@ def test_doctor_flags_blocked_and_rate_limited_hosts(tmp_path, monkeypatch, caps
     assert "FAIL  ConnectionError" in lines["Deribit"]
     assert lines["Kraken"].endswith("200  reachable")
     assert "BlockBeats" not in lines  # its endpoint is gone and the source is off
-    out = capsys.readouterr().out
-    assert out == ""
     assert run(tmp_path, "doctor") == 1
-    assert "not usable from here: Binance spot API, Binance futures API, Deribit, GDELT" in capsys.readouterr().out
-    assert cli.probe_verdict(403) == ("BLOCKED (HTTP 403: restricted location or refused)", False)
-    assert cli.probe_verdict(503) == ("server error", False)
-    assert cli.probe_verdict(400) == ("reachable (asks for a key)", True)
+    out = capsys.readouterr().out
+    assert "not usable from here: Binance spot API, Binance futures API, Deribit\n" in out
+    # Rate limiting passes: listed apart, and on its own it does not fail the check.
+    assert "rate limited right now (usually passes; run doctor again later): GDELT" in out
+    assert cli.probe_verdict(429) == ("rate limited (try again later)", "limited")
+    assert cli.probe_verdict(403) == ("BLOCKED (HTTP 403: restricted location or refused)", "bad")
+    assert cli.probe_verdict(503) == ("server error", "bad")
+    assert cli.probe_verdict(400) == ("reachable (asks for a key)", "ok")
 
 
 def test_collect_check_names_only_the_sources_asked_for(tmp_path, monkeypatch, capsys):
