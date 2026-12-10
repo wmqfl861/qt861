@@ -2,9 +2,11 @@
 
 Time rules (plan, "时间纪律"):
 
-* a signal decided at T trades at the open of the first exchange bar that starts at or
-  after ``T + entry_delay`` (default 5 minutes, the time the live pipeline needs to write
-  its row); a return over horizon H runs from that open to the open H later;
+* a signal trades at the open of the first exchange bar that starts at or after its entry
+  moment: for a live row the later of its ``created_at`` (when it was written) and
+  ``T + entry_delay``; for a replay row ``T`` plus a delay taken from the live record (see
+  :mod:`qt861.backtest.report`). A return over horizon H runs from that open to the open
+  H later;
 * the price baselines (momentum, funding) and the market regime at T use only data that
   was known at T: bars that had closed, funding rates that had settled.
 """
@@ -107,11 +109,22 @@ class PriceHistory:
         stale = moments_ns - known > MAX_GAP.total_seconds() * 1e9
         return np.where(~ok | stale, np.nan, prices)
 
-    def forward_returns(self, as_of: Sequence[datetime], *, entry_delay: timedelta,
-                        horizons: dict[str, timedelta] = RETURN_HORIZONS) -> pd.DataFrame:
-        """Log returns in basis points from the entry open to the open one horizon later."""
+    @staticmethod
+    def _entries(as_of: Sequence[datetime], entry_delay: timedelta | None,
+                 entry_after: Sequence[datetime] | None) -> np.ndarray:
+        if entry_after is not None:
+            return np.array([_ns(t) for t in entry_after], dtype="int64")
         moments = np.array([_ns(t) for t in as_of], dtype="int64")
-        entry_price, entry_time = self.open_at_or_after(moments + int(entry_delay.total_seconds() * 1e9))
+        return moments + int((entry_delay or timedelta(0)).total_seconds() * 1e9)
+
+    def forward_returns(self, as_of: Sequence[datetime], *, entry_delay: timedelta | None = None,
+                        entry_after: Sequence[datetime] | None = None,
+                        horizons: dict[str, timedelta] = RETURN_HORIZONS) -> pd.DataFrame:
+        """Log returns in basis points from the entry open to the open one horizon later.
+
+        The entry is the first open at or after ``entry_after`` (one moment per decision)
+        or, without it, ``as_of + entry_delay``."""
+        entry_price, entry_time = self.open_at_or_after(self._entries(as_of, entry_delay, entry_after))
         out = {"entry_price": entry_price}
         for name, horizon in horizons.items():
             exit_price, _ = self.open_at_or_after(np.where(entry_time > 0, entry_time + int(horizon.total_seconds() * 1e9),
@@ -121,11 +134,12 @@ class PriceHistory:
         return pd.DataFrame(out)
 
     def path_returns(self, as_of: Sequence[datetime], offsets: dict[str, timedelta], *,
-                     entry_delay: timedelta) -> pd.DataFrame:
+                     entry_delay: timedelta | None = None,
+                     entry_after: Sequence[datetime] | None = None) -> pd.DataFrame:
         """Returns from the entry open to ``offset`` later (positive offsets) and from
         ``offset`` before the decision to the decision (negative offsets, known at T)."""
         moments = np.array([_ns(t) for t in as_of], dtype="int64")
-        entry_price, entry_time = self.open_at_or_after(moments + int(entry_delay.total_seconds() * 1e9))
+        entry_price, entry_time = self.open_at_or_after(self._entries(as_of, entry_delay, entry_after))
         known_now = self.close_known_at(moments)
         out = {}
         for name, offset in offsets.items():

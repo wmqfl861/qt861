@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import threading
 from datetime import datetime, timedelta
 
@@ -12,8 +13,11 @@ import pandas as pd
 import pytest
 
 from qt861 import cli
+from qt861.ai.models import model_info
+from qt861.ai.prompts import load_prompt
 from qt861.backtest import metrics
 from qt861.backtest.replay import (
+    USAGE,
     Replay,
     ReplayError,
     ReplaySpec,
@@ -166,27 +170,81 @@ def _signal_store(path, frame, *, cheat: bool, seed: int = 5) -> SignalStore:
 def test_evaluation_finds_a_real_signal_and_rejects_noise(tmp_path, bars, btc):
     market, frame = bars
     prices = PriceHistory(market, btc, ts("2026-01-05 00:00"), ts("2026-04-21 00:00"))
+    holdout_start = ts("2026-03-20 00:00")
     with _signal_store(tmp_path / "cheat.db", frame, cheat=True) as store:
-        good = evaluate(store.rows(mode="replay"), prices, cutoff=None)
+        rows = store.rows(mode="replay")
+    good = evaluate(rows, prices, cutoff=None, holdout_start=holdout_start)
     daily = good["kinds"]["daily"]
-    assert daily["decisions"] == 106
+    assert daily["decisions"] == 106 and daily["entry_delay_minutes"] == 15  # no live record yet
     holdout = daily["segments"]["holdout"]
     assert holdout["rank_ic"]["1d|1d"]["ic"] > 0.5
-    assert daily["gate"]["passed"] and daily["gate"]["segment"] == "holdout"
+    assert daily["gate"]["passed"] and daily["gate"]["verdict"] == "passed"
+    check = daily["gate"]["checks"][0]
+    assert check["t"] >= 2.24 and check["nonoverlapping"]["checked"] and check["nonoverlapping"]["coef"] > 0
+    assert set(daily["sensitivity"]) == {"5", "15", "30"}
     assert daily["segments"]["all"]["strategy"]["signal_1d"]["net"]["sharpe"] > 3
     assert daily["segments"]["all"]["event_study"]["events"] >= 10
     text = render_report(good, title="测试", manifest={"run_label": "replay:t", "start": "2026-01-05",
                                                        "end": "2026-04-20", "kinds": ["daily"], "x_accounts": "all",
                                                        "contaminated": True, "clean_after": "2026-06-30"})
     for expected in ("# 回测报告：测试", "关口通过", "秩相关系数", "事件研究", "分行情状态的命中率", "相对价格基准的增量",
-                     "事后挑选的偏差", "只能当作上限看"):
+                     "事后挑选的偏差", "只能当作上限看", "入场延迟的敏感性", "事先固定"):
         assert expected in text, expected
     json.dumps(good)  # the result is JSON-ready
 
     with _signal_store(tmp_path / "noise.db", frame, cheat=False) as store:
-        noise = evaluate(store.rows(mode="replay"), prices)
+        noise = evaluate(store.rows(mode="replay"), prices, holdout_start=holdout_start)
     assert not noise["kinds"]["daily"]["gate"]["passed"]
     assert abs(noise["kinds"]["daily"]["segments"]["all"]["rank_ic"]["1d|1d"]["ic"]) < 0.25
+
+    # B4: no fixed held-out period, or too few decisions in it: no verdict, and never a
+    # fall-back to the data that was used for tuning.
+    unset = evaluate(rows, prices)["kinds"]["daily"]
+    assert unset["gate"]["verdict"] == "not_set" and not unset["gate"]["passed"]
+    assert "holdout" not in unset["segments"]
+    short = evaluate(rows, prices, holdout_start=ts("2026-04-10 00:00"))["kinds"]["daily"]
+    assert short["gate"]["verdict"] == "undetermined" and not short["gate"]["passed"]
+    assert "无法判断" in render_report(evaluate(rows, prices, holdout_start=ts("2026-04-10 00:00")), title="t")
+
+
+def test_live_rows_enter_after_they_were_written(tmp_path, bars, btc):
+    """B3: a live row written 9 minutes after its decision time trades after that."""
+    from qt861.backtest.report import _entry_moments, live_writing_lags, signal_frame
+
+    market, frame = bars
+    store = SignalStore(tmp_path / "live.db")
+    as_of = ts("2026-02-01 00:10")
+    store.write_run(SignalRun(as_of=as_of, instrument="BTC", kind="daily", mode="live", model_id="m",
+                              prompt_version="p", valid_until=as_of + timedelta(hours=26),
+                              signals=[HorizonSignal("1d", 0.5, 0.5)]), now=as_of + timedelta(minutes=9))
+    rows = store.rows(mode="live")
+    signals = signal_frame(rows)
+    entries = _entry_moments(signals, live=True, delay=timedelta(minutes=5))
+    assert entries == [as_of + timedelta(minutes=9)]
+    prices = PriceHistory(market, btc, ts("2026-01-20 00:00"), ts("2026-02-10 00:00"))
+    fwd = prices.forward_returns([as_of], entry_after=entries)
+    assert fwd["entry_price"][0] == pytest.approx(frame.loc[pd.Timestamp("2026-02-01 00:19", tz="UTC"), "open"])
+    assert live_writing_lags(rows) == {"daily": timedelta(minutes=9)}
+    store.close()
+
+
+def test_prompt_versions_are_evaluated_separately(tmp_path, bars, btc):
+    market, frame = bars
+    store = SignalStore(tmp_path / "v.db")
+    day = ts("2026-01-05 00:10")
+    while day <= ts("2026-04-20 00:10"):
+        version = "synth-v1" if day < ts("2026-03-01 00:00") else "synth-v2"
+        store.write_run(SignalRun(as_of=day, instrument="BTC", kind="daily", mode="replay", model_id="m",
+                                  prompt_version=version, valid_until=day + timedelta(hours=26),
+                                  signals=[HorizonSignal("1d", 0.1, 0.5)]), now=ts("2026-12-01 00:00"))
+        day += timedelta(days=1)
+    prices = PriceHistory(market, btc, ts("2026-01-05 00:00"), ts("2026-04-21 00:00"))
+    result = evaluate(store.rows(mode="replay"), prices, holdout_start=ts("2026-03-20 00:00"))
+    assert set(result["kinds"]) == {"daily@synth-v1", "daily@synth-v2"}
+    assert result["kinds"]["daily@synth-v1"]["decisions"] == 55
+    assert result["kinds"]["daily@synth-v1"]["gate"]["verdict"] == "undetermined"  # no v1 rows in the held-out period
+    assert "提示词 synth-v2" in render_report(result, title="t")
+    store.close()
 
 
 # -------------------------------------------------------------------- replay
@@ -266,12 +324,49 @@ def test_clean_window_replay_end_to_end(tmp_path, btc):
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "done" and manifest["models"]["daily"] == "claude-opus-4-6"
     assert manifest["contaminated"] is False and manifest["run_label"] == "replay:clean-test"
+    # Review: the manifest keeps every prompt in full, not only its name and hash.
+    assert set(manifest["prompts"]) == set(manifest["prompt_versions"].values())
+    for name, version in manifest["prompt_versions"].items():
+        assert manifest["prompts"][version] == load_prompt(name).text
+    with ResearchStore(paths.research_db) as research:
+        for name in ("extract", "threads", "synth"):
+            assert research.prompt_text(load_prompt(name).version) == load_prompt(name).text
     assert list_replays(paths)[0]["label"] == "clean-test"
 
     # Started again: everything is already frozen, nothing is called.
     calls = len(transport.sent)
     again = replay.run(progress=lines.append, sleep=lambda s: None)
     assert again.skipped == 4 and again.done == 0 and len(transport.sent) == calls
+
+
+def test_replay_estimate_prices_the_cache_write(tmp_path, btc):
+    # Review: the main decision call writes its context to the prompt cache at 1.25 x the
+    # input price, and only the samples after it read the cache.
+    spec = ReplaySpec(label="cost", start=ts("2026-01-15 00:00"), end=ts("2026-01-16 00:10"))
+    replay = Replay(paths=Paths(tmp_path / "data"), settings=_replay_settings(), instruments=[btc], spec=spec,
+                    now=Clock(ts("2026-12-09 12:00")))
+    daily = replay.estimate()["decisions"]["daily"]
+    usage = USAGE["daily"]
+    # Opus 4.6: $5 input, $25 output, $0.50 cache read per million tokens.
+    main = (usage["input"] * 5.0 * 1.25 + usage["output"] * 25.0) / 1e6
+    samples = (replay.models.samples - 1) * (usage["input"] * 0.50 + usage["sample_output"] * 25.0) / 1e6
+    thread = model_info(replay.models.threads_model).cost(USAGE["threads"]["input"], USAGE["threads"]["output"])
+    assert daily["per_decision_usd"] == round(main + samples + thread, 3)
+
+
+def test_replay_commit_marks_uncommitted_changes(monkeypatch):
+    # Review: a commit id alone does not say which code ran when files were changed.
+    from qt861.backtest import replay as replay_module
+
+    answers = {"rev-parse": "abc1234\n", "status": " M src/qt861/ai/extract.py\n"}
+
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout=answers[args[1]], stderr="")
+
+    monkeypatch.setattr(replay_module.subprocess, "run", fake_run)
+    assert replay_module._git_commit() == "abc1234-dirty"
+    answers["status"] = ""
+    assert replay_module._git_commit() == "abc1234"
 
 
 def test_contaminated_replay_needs_consent(tmp_path, btc):

@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,40}$")
 KINDS = ("rolling", "daily")
 
+#: The prompts a replay uses; their versions and full text go in its manifest.
+PROMPT_NAMES = ("extract", "threads", "synth", "rebuild")
+
 #: Usage per decision for the cost estimate (plan: "估算假设"), tokens.
 USAGE = {
     "rolling": {"input": 40_000, "output": 6_000, "sample_output": 2_000},
@@ -137,10 +140,18 @@ def watchlist_filter(collect_config, config_dir: Path) -> Callable[[ItemVersion,
 
 
 def _git_commit() -> str | None:
+    """The code's commit, with ``-dirty`` when files differ from it (then the commit alone
+    does not say which code ran)."""
+    here = Path(__file__).resolve().parent
     try:
         found = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5,
-                               cwd=Path(__file__).resolve().parent)
-        return found.stdout.strip() or None
+                               cwd=here)
+        commit = found.stdout.strip() or None
+        if commit is None:
+            return None
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True,
+                                text=True, timeout=10, cwd=here)
+        return commit + ("-dirty" if status.stdout.strip() else "")
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -233,7 +244,9 @@ class Replay:
                 continue
             usage = USAGE[kind]
             info = model_info(self.models.rolling_model if kind == "rolling" else self.models.daily_model)
-            main = info.cost(usage["input"], usage["output"])
+            # The main call writes the context to the prompt cache (1.25 x); the samples send
+            # the same system, context and schema after it, so they read it.
+            main = info.cost(0, usage["output"], cache_write=usage["input"])
             samples = (self.models.samples - 1) * info.cost(0, usage["sample_output"], cache_read=usage["input"])
             thread = threads.cost(USAGE["threads"]["input"], USAGE["threads"]["output"])
             per_kind[kind] = {"decisions": n, "per_decision_usd": round(main + samples + thread, 3),
@@ -260,7 +273,9 @@ class Replay:
         record = {
             **spec, "run_label": self.spec.run_label, "status": status, "updated_at": to_iso(self._now()),
             "models": self._models_dict(),
-            "prompt_versions": {name: load_prompt(name).version for name in ("extract", "threads", "synth", "rebuild")},
+            "prompt_versions": {name: load_prompt(name).version for name in PROMPT_NAMES},
+            # The full text, so a replay can be read and repeated after the files change.
+            "prompts": {load_prompt(name).version: load_prompt(name).text for name in PROMPT_NAMES},
             "clean_after": self.clean_after.isoformat(), "contaminated": self.contaminated, "git_commit": _git_commit(),
         }
         if outcome is not None:

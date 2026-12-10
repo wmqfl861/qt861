@@ -67,6 +67,11 @@ def newey_west(y: np.ndarray, x: np.ndarray, lags: int) -> dict:
     return {"n": n, "beta": beta.tolist(), "se": se.tolist(), "t": t.tolist(), "r2": float(r2)}
 
 
+def _constant(values: np.ndarray) -> bool:
+    """No variation at all (a float std of a constant series need not be exactly 0)."""
+    return len(values) == 0 or bool(np.nanmax(values) == np.nanmin(values))
+
+
 def _finite(*columns) -> np.ndarray:
     mask = np.ones(len(columns[0]), dtype=bool)
     for column in columns:
@@ -79,7 +84,7 @@ def rank_ic(score, ret, lags: int) -> dict:
     ret = np.asarray(ret, dtype="float64")
     mask = _finite(score, ret)
     n = int(mask.sum())
-    if n < MIN_OBS or np.nanstd(score[mask]) == 0:
+    if n < MIN_OBS or _constant(score[mask]):
         return {"ic": None, "t": None, "n": n}
     rs, rr = ranks(score[mask]), ranks(ret[mask])
     fit = newey_west(rr, rs, lags)
@@ -187,7 +192,7 @@ def incremental(ret, score, baselines: pd.DataFrame, lags: int) -> dict:
     columns = [baselines[c].to_numpy(dtype="float64") for c in usable]
     mask = _finite(ret, score, *columns) if columns else _finite(ret, score)
     n = int(mask.sum())
-    if n < MIN_OBS or np.nanstd(score[mask]) == 0:
+    if n < MIN_OBS or _constant(score[mask]):
         return {"n": n, "baselines": usable}
     y = ranks(ret[mask])
     base = np.column_stack([ranks(c[mask]) for c in columns]) if columns else np.zeros((n, 0))
@@ -204,6 +209,33 @@ def incremental(ret, score, baselines: pd.DataFrame, lags: int) -> dict:
         "t_score": _round(fit_full["t"][-1], 2),
         "t_baselines": {name: _round(fit_full["t"][i + 1], 2) for i, name in enumerate(usable)},
     }
+
+
+MIN_NONOVERLAP = 10
+
+
+def nonoverlapping(ret, score, baselines: pd.DataFrame, every: int) -> dict:
+    """The incremental regression on every ``every``-th decision only, so that no two
+    returns overlap: a check that the Newey-West correction is not flattering the t value
+    (with a 4-hour step a 1-week return overlaps the next 41)."""
+    every = max(1, int(every))
+    ret = np.asarray(ret, dtype="float64")
+    score = np.asarray(score, dtype="float64")
+    base_mask = _finite(ret, score)
+    need = max(MIN_NONOVERLAP, 0.8 * base_mask.sum())
+    usable = [c for c in baselines.columns
+              if np.isfinite(baselines[c].to_numpy(dtype="float64")[base_mask]).sum() >= need]
+    picks = np.flatnonzero(base_mask)[::every]
+    columns = [baselines[c].to_numpy(dtype="float64")[picks] for c in usable]
+    y_raw, x_raw = ret[picks], score[picks]
+    mask = _finite(y_raw, x_raw, *columns) if columns else _finite(y_raw, x_raw)
+    n = int(mask.sum())
+    if n < MIN_NONOVERLAP or _constant(x_raw[mask]):
+        return {"n": n, "every": every}
+    y = ranks(y_raw[mask])
+    x = np.column_stack([*(ranks(c[mask]) for c in columns), ranks(x_raw[mask])])
+    fit = newey_west(y, x, 0)
+    return {"n": n, "every": every, "coef_score": _round(fit["beta"][-1], 4), "t_score": _round(fit["t"][-1], 2)}
 
 
 def strategy(times: Sequence, positions, entry_prices, *, cost_bps: float) -> dict:

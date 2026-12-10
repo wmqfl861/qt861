@@ -142,6 +142,7 @@ class Synthesizer:
         self.samples = max(1, samples)
         self._now = now
         self.prompt = load_prompt("synth")
+        research.save_prompt(self.prompt.version, self.prompt.text, now())
 
     def _request(self, context_json: str, task: str, purpose: str, max_tokens: int) -> LLMRequest:
         # One schema for every call: a different output format would invalidate the cache.
@@ -223,6 +224,7 @@ class Synthesizer:
     def rebuild(self, ctx: SynthContext, rolling_state: dict) -> dict:
         """Weekly drift check: a fresh state from threads and data, compared with the rolling one."""
         prompt = load_prompt("rebuild")
+        self.research.save_prompt(prompt.version, prompt.text, self._now())
         payload = json.loads(ctx.to_json())
         payload.pop("previous_state", None)
         payload.pop("recent_changelog", None)

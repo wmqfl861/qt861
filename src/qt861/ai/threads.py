@@ -84,6 +84,8 @@ class ThreadKeeper:
         self.effort = effort
         self._now = now
         self.prompt = load_prompt("threads")
+        # Every prompt version is kept in full, so a stored run can be read again later.
+        research.save_prompt(self.prompt.version, self.prompt.text, now())
 
     def current(self, as_of: datetime, instrument: str) -> dict[str, ThreadVersion]:
         threads = self.research.threads_as_of(self.run_label, as_of)

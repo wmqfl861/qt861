@@ -68,7 +68,7 @@ def cmd_evaluate(ctx) -> int:
     from ..market.calibrate import cost_model
     from ..store.signals import SignalStore
     from .replay import replay_dir
-    from .report import evaluate, render_report, write_outputs
+    from .report import evaluate, live_writing_lags, render_report, write_outputs
     from .returns import PriceHistory
 
     args = ctx.args
@@ -96,14 +96,22 @@ def cmd_evaluate(ctx) -> int:
         raise SystemExit("no exchange bars for this period: run `qt861 market download` first")
     cost = cost_model(ctx.paths.market, instrument.code, default_bps=float(ctx.settings.get("backtest.default_cost_bps", 5.0)))
     cutoff = date.fromisoformat(manifest["clean_after"]) if manifest.get("clean_after") else None
-    result = evaluate(rows, prices, entry_delay=timedelta(minutes=args.entry_delay_minutes),
-                      holdout_start=parse_time(args.holdout_start) if args.holdout_start else None,
+    holdout = args.holdout_start or ctx.settings.get("backtest.holdout_start")
+    lags = {}
+    if not args.live and ctx.paths.signals_db.is_file():
+        # Replay rows enter as late as live rows really get written.
+        with SignalStore(ctx.paths.signals_db) as live_store:
+            lags = live_writing_lags(live_store.rows(instrument=instrument.code, mode="live"))
+    delay = timedelta(minutes=args.entry_delay_minutes) if args.entry_delay_minutes is not None else None
+    result = evaluate(rows, prices, live=args.live, entry_delay=delay, entry_delay_by_kind=lags,
+                      holdout_start=parse_time(str(holdout)) if holdout else None,
                       cost=cost, cutoff=cutoff, kinds=args.kind or None)
     report = render_report(result, title=title, manifest=manifest)
     md_path, json_path = write_outputs(folder, result, report)
-    for kind, res in result["kinds"].items():
-        print(f"{kind}: {res['decisions']} decisions, gate {'PASSED' if res['gate']['passed'] else 'not passed'} "
-              f"({res['gate']['segment']})")
+    words = {"passed": "PASSED", "failed": "not passed", "undetermined": "undetermined (too few held-out decisions)",
+             "not_set": "no verdict (no backtest.holdout_start)"}
+    for key, res in result["kinds"].items():
+        print(f"{key}: {res['decisions']} decisions, gate {words[res['gate']['verdict']]}")
     print(f"report: {md_path}\ndata:   {json_path}")
     return 0
 
@@ -149,7 +157,9 @@ def register(groups) -> None:
     p.add_argument("--live", action="store_true", help="evaluate the live forward record instead")
     p.add_argument("--instrument", default="BTC")
     p.add_argument("--kind", action="append", choices=("rolling", "daily", "bottom_up", "blend"))
-    p.add_argument("--holdout-start", help="start of the held-out period (default: the last quarter)")
-    p.add_argument("--entry-delay-minutes", type=float, default=5)
+    p.add_argument("--holdout-start", help="start of the held-out period (default: backtest.holdout_start)")
+    p.add_argument("--entry-delay-minutes", type=float,
+                   help="replays: minutes after the decision to enter (default: the live record's 90th percentile "
+                        "writing lag, else 15); live: the least delay after the decision (default 5)")
     p.set_defaults(func=cmd_evaluate)
     backtest.add_parser("list", help="replays and their status").set_defaults(func=cmd_list)
