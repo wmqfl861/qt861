@@ -6,7 +6,6 @@ Every command reads the live run (run label ``live``) unless ``--label`` names a
 from __future__ import annotations
 
 import json
-import statistics
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -64,19 +63,10 @@ def _at(ctx) -> datetime:
 
 
 def estimate_extraction(items, system_chars: int, model: str, *, batch: bool) -> dict:
-    """Rough cost of extracting ``items`` (about 3 characters per token, 350 output tokens)."""
-    from .extract import MAX_TEXT_CHARS
-    from .models import model_info
+    """Rough cost of extracting ``items`` (see :func:`qt861.ai.extract.estimate_cost`)."""
+    from .extract import estimate_cost
 
-    if not items:
-        return {"items": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
-    sizes = [len(i.title) + min(len(i.text), MAX_TEXT_CHARS) + 300 for i in items]
-    per_item_in = (system_chars + statistics.fmean(sizes)) / 3.0
-    input_tokens = int(per_item_in * len(items))
-    output_tokens = 350 * len(items)
-    info = model_info(model)
-    return {"items": len(items), "input_tokens": input_tokens, "output_tokens": output_tokens,
-            "cost_usd": round(info.cost(input_tokens, output_tokens, batch=batch), 2)}
+    return estimate_cost(items, system_chars, model, batch=batch)
 
 
 def cmd_extract(ctx) -> int:

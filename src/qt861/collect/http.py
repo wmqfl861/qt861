@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -14,6 +15,17 @@ from ..config import HttpSettings
 from .base import FetchError
 
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
+_URL_QUERY = re.compile(r"(https?://[^\s'\"?<>]+)\?[^\s'\"<>)]*")
+_SECRET_PARAM = re.compile(r"((?:api_?key|app_?token|access_?token|token|key|secret|password|signature)=)[^&\s'\"<>)]+",
+                           re.IGNORECASE)
+
+
+def redact(text: str) -> str:
+    """Error text without query strings or secret parameters (FRED puts its key in the URL).
+
+    Error messages end up in logs, ``status/run.json`` and backups.
+    """
+    return _SECRET_PARAM.sub(r"\1***", _URL_QUERY.sub(r"\1?…", str(text)))
 
 
 @dataclass(frozen=True)
@@ -81,7 +93,7 @@ class HttpClient:
                         response.status_code, response.headers, b"".join(chunks), response.url
                     )
             except requests.RequestException as exc:
-                last_error = FetchError(f"{type(exc).__name__}: {exc}")
+                last_error = FetchError(redact(f"{type(exc).__name__}: {exc}"))
         assert last_error is not None
         raise last_error
 
@@ -108,6 +120,6 @@ class HttpClient:
                     return status, digest.hexdigest()
             except requests.RequestException as exc:
                 dest.unlink(missing_ok=True)
-                last_error = FetchError(f"{type(exc).__name__}: {exc}")
+                last_error = FetchError(redact(f"{type(exc).__name__}: {exc}"))
         assert last_error is not None
         raise last_error

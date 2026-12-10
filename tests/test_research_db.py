@@ -63,11 +63,14 @@ def test_llm_calls_and_spend(research):
     )
     research.log_call(**base)
     research.log_call(**base)
-    research.log_call(**{**base, "ok": 0, "cost_usd": None, "error": "boom"})
+    research.log_call(**{**base, "ok": 0, "cost_usd": None, "error": "connection reset"})
+    # A reply that failed validation was billed all the same: it counts towards the cap.
+    research.log_call(**{**base, "ok": 0, "cost_usd": 0.0003, "error": "bad JSON"})
     research.log_call(**{**base, "run_label": "replay-a", "cost_usd": 1.0})
     spend = research.spend(run_label="live")
-    assert spend["extract:claude-haiku-5-5"]["n"] == 2
-    assert spend["extract:claude-haiku-5-5"]["cost"] == pytest.approx(0.0004)
+    assert spend["extract:claude-haiku-5-5"]["n"] == 4
+    assert spend["extract:claude-haiku-5-5"]["n_ok"] == 2
+    assert spend["extract:claude-haiku-5-5"]["cost"] == pytest.approx(0.0007)
     with pytest.raises(sqlite3.DatabaseError, match="append-only"):
         research._conn.execute("DELETE FROM llm_calls")
 
@@ -105,8 +108,16 @@ def test_threads_and_state_are_point_in_time_and_namespaced(research):
     at_nine = research.threads_as_of("live", ts("2026-12-09 09:00"))
     assert at_nine["rates_path"].stance == -0.2 and at_nine["etf_flows"].version == 1
     assert research.threads_as_of("replay", ts("2026-12-09 09:00"))["rates_path"].stance == 0.9
-    with pytest.raises(sqlite3.IntegrityError):
-        research.save_thread("live", _thread("rates_path", 2, "2026-12-09 09:00"), now)
+    # Version numbers are assigned on save, so two writers holding the same old version
+    # (a live cycle and a check run, say) cannot collide.
+    saved = research.save_thread("live", _thread("rates_path", 2, "2026-12-09 09:00"), now)
+    assert saved.version == 3
+    assert research.threads_as_of("live", ts("2026-12-09 10:00"))["rates_path"].version == 3
+    # A replay re-running an earlier decision writes an older-dated version: reads still
+    # pick the version by date first.
+    research.save_thread("live", _thread("rates_path", 1, "2026-12-09 05:00", 0.7), now)
+    assert research.threads_as_of("live", ts("2026-12-09 06:00"))["rates_path"].stance == 0.7
+    assert research.threads_as_of("live", ts("2026-12-09 10:00"))["rates_path"].version == 3
 
     for version, hour in ((1, "04:00"), (2, "08:00")):
         research.save_state(

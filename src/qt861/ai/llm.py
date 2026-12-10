@@ -28,7 +28,7 @@ from datetime import datetime
 from typing import Any
 
 from ..clock import to_iso, utc_now
-from .models import model_info
+from .models import billing_info, model_info
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +38,40 @@ STREAM_ABOVE = 16_000
 
 
 class LLMError(RuntimeError):
-    pass
+    """A model call that produced no usable answer.
+
+    ``kind`` says what a retry can expect: ``"permanent"`` (this request fails again: the
+    answer was cut off or the API rejected the request as invalid), ``"transient"`` (it
+    may work next time), or ``"systemic"`` (the service, the key or the budget is the
+    problem, not this request: nothing should be counted against the request).
+    """
+
+    def __init__(self, message: str, *, kind: str = "transient") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class LLMRefusal(LLMError):
-    pass
+    def __init__(self, message: str) -> None:
+        super().__init__(message, kind="permanent")
+
+
+#: HTTP statuses that mean "this request is invalid" rather than "the service has a problem".
+_PERMANENT_STATUSES = {400, 413, 422}
+
+
+def _batch_error_kind(error: str | None) -> str:
+    """``errored: invalid_request_error: ...`` is this request's fault; an API error,
+    a cancelled or an expired batch is not."""
+    return "permanent" if (error or "").startswith("errored: invalid_request") else "systemic"
+
+
+def error_kind(exc: BaseException) -> str:
+    """Classify an exception raised by the transport (see :class:`LLMError`)."""
+    status = getattr(exc, "status_code", None)
+    if status in _PERMANENT_STATUSES:
+        return "permanent"
+    return "systemic"
 
 
 @dataclass
@@ -149,7 +178,8 @@ class AnthropicTransport:
                 yield item.custom_id, result.message, None
             else:
                 error = getattr(getattr(result, "error", None), "error", None)
-                yield item.custom_id, None, f"{result.type}: {getattr(error, 'message', '') or ''}"
+                yield item.custom_id, None, (f"{result.type}: {getattr(error, 'type', '') or ''}: "
+                                             f"{getattr(error, 'message', '') or ''}")
 
 
 # ---------------------------------------------------------------------- client
@@ -170,24 +200,19 @@ def _usage_cost(message, *, batch: bool) -> tuple[dict, float, bool]:
     }
     iterations = getattr(usage, "iterations", None) or []
     fallback_used = any(getattr(it, "type", "") == "fallback_message" for it in iterations)
+    served = getattr(message, "model", None)
     if iterations:
-        # Each attempt bills at the rates of the model that ran it.
+        # Each attempt bills at the rates of the model that ran it; a model missing from
+        # the table counts at the highest listed rates (never as free).
         cost = 0.0
         for it in iterations:
-            try:
-                info = model_info(getattr(it, "model", None) or message.model)
-            except KeyError:
-                info = model_info(message.model)
-            cost += info.cost(int(it.input_tokens or 0), int(it.output_tokens or 0),
+            info = billing_info(getattr(it, "model", None) or served)
+            cost += info.cost(int(getattr(it, "input_tokens", 0) or 0), int(getattr(it, "output_tokens", 0) or 0),
                               int(getattr(it, "cache_read_input_tokens", 0) or 0),
                               int(getattr(it, "cache_creation_input_tokens", 0) or 0), batch=batch)
     else:
-        try:
-            info = model_info(message.model)
-        except KeyError:
-            info = None
-        cost = info.cost(tokens["input_tokens"], tokens["output_tokens"], tokens["cache_read_tokens"],
-                         tokens["cache_write_tokens"], batch=batch) if info else 0.0
+        cost = billing_info(served).cost(tokens["input_tokens"], tokens["output_tokens"],
+                                         tokens["cache_read_tokens"], tokens["cache_write_tokens"], batch=batch)
     return tokens, cost, fallback_used
 
 
@@ -245,7 +270,8 @@ class LLMClient:
             raise LLMRefusal(f"{request.purpose}: the model declined (served by {result.served_model})")
         if result.stop_reason == "max_tokens":
             self._log(request, result, ok=False, error="max_tokens", batch=batch)
-            raise LLMError(f"{request.purpose}: answer cut off at max_tokens={request.max_tokens}")
+            raise LLMError(f"{request.purpose}: answer cut off at max_tokens={request.max_tokens}",
+                           kind="permanent")
         try:
             result.data = json.loads(result.text)
         except json.JSONDecodeError as exc:
@@ -254,23 +280,45 @@ class LLMClient:
         self._log(request, result, ok=True, error=None, batch=batch)
         return result
 
+    def _check_budget(self, extra_usd: float = 0.0) -> None:
+        if self.budget_usd is None:
+            return
+        if self.spent_usd >= self.budget_usd or (extra_usd and self.spent_usd + extra_usd > self.budget_usd):
+            raise LLMError(f"budget of {self.budget_usd:.2f} USD for this run is used up "
+                           f"({self.spent_usd:.2f} spent" + (f", {extra_usd:.2f} more needed)" if extra_usd else ")"),
+                           kind="systemic")
+
     def call(self, request: LLMRequest) -> LLMResult:
-        if self.budget_usd is not None and self.spent_usd >= self.budget_usd:
-            raise LLMError(f"budget of {self.budget_usd:.2f} USD for this run is used up")
-        info = model_info(request.model)
+        self._check_budget()
+        try:
+            info = model_info(request.model)
+        except KeyError as exc:
+            raise LLMError(str(exc), kind="systemic") from None
         params = request.params()
         started = time.monotonic()
         try:
             message = self.transport.send(params, fallbacks=self.allow_fallbacks and info.fallbacks)
         except Exception as exc:
             self._log(request, None, ok=False, error=f"{type(exc).__name__}: {exc}"[:2000], batch=False)
-            raise LLMError(f"{request.purpose}: {type(exc).__name__}: {exc}") from exc
-        return self._finish(request, self._to_result(request, message, started, batch=False), batch=False)
+            raise LLMError(f"{request.purpose}: {type(exc).__name__}: {exc}", kind=error_kind(exc)) from exc
+        try:
+            result = self._to_result(request, message, started, batch=False)
+        except Exception as exc:
+            # Billed but unreadable: keep a record of the call, never lose it.
+            self._log(request, None, ok=False, error=f"unreadable response: {type(exc).__name__}: {exc}"[:2000],
+                      batch=False)
+            raise LLMError(f"{request.purpose}: unreadable response: {type(exc).__name__}: {exc}") from exc
+        return self._finish(request, result, batch=False)
 
     # ----------------------------------------------------------------- batches
 
-    def submit_batch(self, requests: list[LLMRequest]) -> str:
-        """Half-price asynchronous calls (no fallbacks: the Batches API rejects them)."""
+    def submit_batch(self, requests: list[LLMRequest], *, estimate_usd: float | None = None) -> str:
+        """Half-price asynchronous calls (no fallbacks: the Batches API rejects them).
+
+        With a budget, the batch is only sent when its estimated cost still fits: its
+        real cost is only known once the results are collected.
+        """
+        self._check_budget(estimate_usd or 0.0)
         return self.transport.submit_batch([(r.custom_id or r.hash(), r.params()) for r in requests])
 
     def batch_status(self, batch_id: str) -> str:
@@ -284,11 +332,17 @@ class LLMClient:
                 continue
             if message is None:
                 self._log(request, None, ok=False, error=error, batch=True)
-                out[custom_id] = LLMError(error or "batch request failed")
+                out[custom_id] = LLMError(error or "batch request failed", kind=_batch_error_kind(error))
                 continue
             try:
-                out[custom_id] = self._finish(request, self._to_result(request, message, time.monotonic(), batch=True),
-                                              batch=True)
+                result = self._to_result(request, message, time.monotonic(), batch=True)
+            except Exception as exc:
+                self._log(request, None, ok=False, error=f"unreadable response: {type(exc).__name__}: {exc}"[:2000],
+                          batch=True)
+                out[custom_id] = LLMError(f"unreadable response: {exc}")
+                continue
+            try:
+                out[custom_id] = self._finish(request, result, batch=True)
             except LLMError as exc:
                 out[custom_id] = exc
         return out

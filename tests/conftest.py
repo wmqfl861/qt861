@@ -32,6 +32,10 @@ class Clock:
         self.now += timedelta(**kwargs)
         return self.now
 
+    def set(self, moment: datetime) -> datetime:
+        self.now = moment
+        return self.now
+
 
 @dataclass
 class FakeHttp:

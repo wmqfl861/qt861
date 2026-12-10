@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from qt861.collect.base import FetchError
@@ -93,6 +95,37 @@ def test_gdelt_gap_detection(clock):
     assert result.truncated  # 2 items == max_records
     from qt861.store.news_db import IngestStats
     assert collector.possible_gap(result, IngestStats(), None)
+
+
+def test_gdelt_full_page_is_judged_on_raw_rows(clock):
+    # 3 rows come back, one is a duplicate URL: the page was still full.
+    source = SourceConfig(id="g", kind="gdelt", name="g", category="index", interval_seconds=900,
+                          query="bitcoin", timespan_minutes=60, max_records=3)
+    collector = GdeltCollector(source, FakeHttp(lambda *a: response(GDELT_BODY)), now_fn=clock)
+    result = collector.fetch(SourceState())
+    assert len(result.items) == 2 and result.truncated
+
+
+def test_http_errors_never_carry_keys():
+    import requests
+
+    from qt861.collect.http import HttpClient, redact
+
+    url = "https://api.stlouisfed.org/fred/series/observations?series_id=PAYEMS&api_key=abc123secret&file_type=json"
+    assert "abc123secret" not in redact(f"Max retries exceeded with url: {url} (Caused by ...)")
+    assert "api_key=***" in redact("api_key=abc123secret&x=1")
+
+    class Broken(requests.Session):
+        def get(self, *args, **kwargs):
+            raise requests.ConnectionError(f"HTTPSConnectionPool: Max retries exceeded with url: {url}")
+
+    client = HttpClient(session=Broken(), retries=0)
+    with pytest.raises(FetchError) as info:
+        client.get("https://api.stlouisfed.org/fred/series/observations", params={"api_key": "abc123secret"})
+    assert "abc123secret" not in str(info.value) and "stlouisfed.org" in str(info.value)
+    with pytest.raises(FetchError) as info:
+        client.download(url, Path("/nonexistent/x"))
+    assert "abc123secret" not in str(info.value)
 
 
 def test_gdelt_backfill_splits_full_windows(tmp_path):

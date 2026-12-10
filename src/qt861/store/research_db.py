@@ -23,7 +23,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -158,6 +158,25 @@ CREATE TABLE cursors (
     value      TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- Live extraction failures per item version: after a few, the item is given up on so
+-- that one bad item never stops the queue.
+CREATE TABLE extract_failures (
+    item_version_id INTEGER NOT NULL,
+    model           TEXT NOT NULL,
+    prompt_version  TEXT NOT NULL,
+    attempts        INTEGER NOT NULL,
+    last_error      TEXT,
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (item_version_id, model, prompt_version)
+);
+
+-- The full text of every prompt version a model call used (the plan keeps them all).
+CREATE TABLE prompts (
+    prompt_version TEXT PRIMARY KEY,
+    text           TEXT NOT NULL,
+    first_used_at  TEXT NOT NULL
+);
 """ + "\n".join(
     f"""
 CREATE TRIGGER {table}_no_update BEFORE UPDATE ON {table}
@@ -257,7 +276,8 @@ class ResearchStore:
             return int(cursor.lastrowid)
 
     def spend(self, since: datetime | None = None, run_label: str | None = None) -> dict:
-        clauses, params = ["ok = 1"], []
+        """Cost by purpose and model. Failed calls count too: they were billed all the same."""
+        clauses, params = ["1 = 1"], []
         if since is not None:
             clauses.append("created_at >= ?")
             params.append(to_iso(since))
@@ -265,8 +285,8 @@ class ResearchStore:
             clauses.append("run_label = ?")
             params.append(run_label)
         rows = self._conn.execute(
-            f"""SELECT purpose, model, COUNT(*) AS n, SUM(input_tokens) AS inp,
-                       SUM(output_tokens) AS outp, SUM(cost_usd) AS cost
+            f"""SELECT purpose, model, COUNT(*) AS n, SUM(ok) AS n_ok, SUM(input_tokens) AS inp,
+                       SUM(output_tokens) AS outp, COALESCE(SUM(cost_usd), 0) AS cost
                 FROM llm_calls WHERE {' AND '.join(clauses)} GROUP BY purpose, model""",
             params,
         ).fetchall()
@@ -372,7 +392,22 @@ class ResearchStore:
 
     # ------------------------------------------------------------------ threads
 
-    def save_thread(self, run_label: str, thread: ThreadVersion, created_at: datetime) -> None:
+    def save_thread(self, run_label: str, thread: ThreadVersion, created_at: datetime) -> ThreadVersion:
+        """Store a new version; its number is assigned here (the highest so far plus one).
+
+        A replay that re-runs an earlier decision writes a version dated before newer
+        ones; reads order by date first, so each decision still sees the right one.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(version) AS v FROM thread_versions WHERE run_label = ? AND thread_key = ?",
+                (run_label, thread.thread_key),
+            ).fetchone()
+            thread = replace(thread, version=int(row["v"] or 0) + 1)
+            self._insert_thread(run_label, thread, created_at)
+        return thread
+
+    def _insert_thread(self, run_label: str, thread: ThreadVersion, created_at: datetime) -> None:
         self._conn.execute(
             """INSERT INTO thread_versions (run_label, thread_key, version, as_of, scope, title,
                    status, summary, stance, weight, heat, timeline_json, catalysts_json,
@@ -393,7 +428,7 @@ class ResearchStore:
         rows = self._conn.execute(
             """SELECT * FROM (
                    SELECT t.*, ROW_NUMBER() OVER (
-                       PARTITION BY thread_key ORDER BY version DESC) AS rn
+                       PARTITION BY thread_key ORDER BY as_of DESC, version DESC) AS rn
                    FROM thread_versions t WHERE run_label = ? AND as_of <= ?
                ) WHERE rn = 1 ORDER BY thread_key""",
             (run_label, to_iso(as_of)),
@@ -411,22 +446,30 @@ class ResearchStore:
 
     def save_state(
         self, run_label: str, version: StateVersion, created_at: datetime
-    ) -> None:
-        self._conn.execute(
-            """INSERT INTO state_versions (run_label, instrument, version, as_of, state_json,
-                   changelog_json, changed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                run_label, version.instrument, version.version, to_iso(version.as_of),
-                json.dumps(version.state, ensure_ascii=False, sort_keys=True),
-                json.dumps(version.changelog, ensure_ascii=False), version.changed_by,
-                to_iso(created_at),
-            ),
-        )
+    ) -> StateVersion:
+        """Store a new version; its number is assigned here (see :meth:`save_thread`)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(version) AS v FROM state_versions WHERE run_label = ? AND instrument = ?",
+                (run_label, version.instrument),
+            ).fetchone()
+            version = replace(version, version=int(row["v"] or 0) + 1)
+            self._conn.execute(
+                """INSERT INTO state_versions (run_label, instrument, version, as_of, state_json,
+                       changelog_json, changed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_label, version.instrument, version.version, to_iso(version.as_of),
+                    json.dumps(version.state, ensure_ascii=False, sort_keys=True),
+                    json.dumps(version.changelog, ensure_ascii=False), version.changed_by,
+                    to_iso(created_at),
+                ),
+            )
+        return version
 
     def state_as_of(self, run_label: str, instrument: str, as_of: datetime) -> StateVersion | None:
         row = self._conn.execute(
             """SELECT * FROM state_versions WHERE run_label = ? AND instrument = ? AND as_of <= ?
-               ORDER BY version DESC LIMIT 1""",
+               ORDER BY as_of DESC, version DESC LIMIT 1""",
             (run_label, instrument, to_iso(as_of)),
         ).fetchone()
         if row is None:
@@ -440,7 +483,7 @@ class ResearchStore:
     def state_history(self, run_label: str, instrument: str, start: datetime, end: datetime) -> list[StateVersion]:
         rows = self._conn.execute(
             """SELECT * FROM state_versions WHERE run_label = ? AND instrument = ?
-               AND as_of > ? AND as_of <= ? ORDER BY version""",
+               AND as_of > ? AND as_of <= ? ORDER BY as_of, version""",
             (run_label, instrument, to_iso(start), to_iso(end)),
         ).fetchall()
         return [
@@ -484,11 +527,83 @@ class ResearchStore:
         ).fetchone()
         return dict(row) if row else None
 
+    # ------------------------------------------------------- extraction support
+
+    def note_extract_failure(self, item_version_id: int, model: str, prompt_version: str, error: str,
+                             now: datetime) -> int:
+        """Count one more failed attempt; returns the number of attempts so far."""
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO extract_failures (item_version_id, model, prompt_version, attempts,
+                       last_error, updated_at) VALUES (?, ?, ?, 1, ?, ?)
+                   ON CONFLICT(item_version_id, model, prompt_version) DO UPDATE SET
+                       attempts = attempts + 1, last_error = excluded.last_error,
+                       updated_at = excluded.updated_at""",
+                (item_version_id, model, prompt_version, error[:2000], to_iso(now)),
+            )
+            row = self._conn.execute(
+                """SELECT attempts FROM extract_failures WHERE item_version_id = ? AND model = ?
+                   AND prompt_version = ?""",
+                (item_version_id, model, prompt_version),
+            ).fetchone()
+        return int(row["attempts"])
+
+    def last_ok_call_at(self, purpose: str, model: str) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT MAX(created_at) AS t FROM llm_calls WHERE purpose = ? AND model = ? AND ok = 1",
+            (purpose, model),
+        ).fetchone()
+        return from_iso(row["t"]) if row["t"] else None
+
+    def given_up_ids(self, ids: Sequence[int], model: str, prompt_version: str, max_attempts: int) -> set[int]:
+        """Item versions whose extraction failed ``max_attempts`` times or more."""
+        found: set[int] = set()
+        for start in range(0, len(ids), 500):
+            chunk = list(ids[start : start + 500])
+            if not chunk:
+                continue
+            marks = ", ".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"""SELECT item_version_id FROM extract_failures
+                    WHERE model = ? AND prompt_version = ? AND attempts >= ? AND item_version_id IN ({marks})""",
+                [model, prompt_version, max_attempts, *chunk],
+            ).fetchall()
+            found.update(int(r["item_version_id"]) for r in rows)
+        return found
+
+    def extraction_ids_created_after(self, model: str, prompt_version: str, after: datetime,
+                                     limit: int = 5000) -> list[int]:
+        """Item versions whose extraction was stored after ``after`` (wall-clock time)."""
+        rows = self._conn.execute(
+            """SELECT item_version_id FROM extractions WHERE model = ? AND prompt_version = ?
+               AND relevant = 1 AND created_at > ? ORDER BY created_at LIMIT ?""",
+            (model, prompt_version, to_iso(after), limit),
+        ).fetchall()
+        return [int(r["item_version_id"]) for r in rows]
+
+    def save_prompt(self, prompt_version: str, text: str, now: datetime) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO prompts (prompt_version, text, first_used_at) VALUES (?, ?, ?)",
+                (prompt_version, text, to_iso(now)),
+            )
+
+    def prompt_text(self, prompt_version: str) -> str | None:
+        row = self._conn.execute("SELECT text FROM prompts WHERE prompt_version = ?",
+                                 (prompt_version,)).fetchone()
+        return row["text"] if row else None
+
     # ------------------------------------------------------------------ cursors
 
     def get_cursor(self, name: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM cursors WHERE name = ?", (name,)).fetchone()
         return row["value"] if row else default
+
+    def cursors_with_prefix(self, prefix: str) -> dict[str, str]:
+        rows = self._conn.execute(
+            "SELECT name, value FROM cursors WHERE substr(name, 1, ?) = ?", (len(prefix), prefix)
+        ).fetchall()
+        return {r["name"]: r["value"] for r in rows}
 
     def set_cursor(self, name: str, value: str, now: datetime) -> None:
         self._conn.execute(

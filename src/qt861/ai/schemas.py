@@ -105,10 +105,6 @@ def synth_schema() -> dict:
     })
 
 
-def signals_only_schema() -> dict:
-    return _obj({**SIGNAL_FIELDS, "rationale": STRING})
-
-
 def rebuild_schema() -> dict:
     return _obj({
         "state": _obj({section: STRING for section in STATE_SECTIONS}),

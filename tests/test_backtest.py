@@ -329,7 +329,7 @@ def test_slot_arithmetic_and_catch_up():
     assert job.next_due(ts("2026-12-09 04:00"), ts("2026-12-09 04:07")) == ts("2026-12-09 08:00")
 
 
-def test_lane_runs_due_jobs_and_survives_failures(tmp_path):
+def test_lane_runs_due_jobs_and_survives_failures(tmp_path, caplog):
     clock = Clock(ts("2026-12-09 10:00"))
     seen: list[tuple[str, datetime]] = []
 
@@ -339,7 +339,7 @@ def test_lane_runs_due_jobs_and_survives_failures(tmp_path):
 
     def bad(due):
         seen.append(("bad", due))
-        raise RuntimeError("boom")
+        raise RuntimeError("boom at https://api.stlouisfed.org/fred/x?series_id=A&api_key=SECRETKEY1")
 
     status = StatusFile(tmp_path / "run.json", now=clock)
     stop = threading.Event()
@@ -354,6 +354,9 @@ def test_lane_runs_due_jobs_and_survives_failures(tmp_path):
     payload = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
     assert payload["jobs"]["bad"]["last_ok"] is False and "boom" in payload["jobs"]["bad"]["last_error"]
     assert payload["jobs"]["good"]["runs"] == 2 and payload["jobs"]["good"]["next_due"].startswith("2026-12-09T10:20")
+    # Keys in error text stay out of run.json and the log.
+    assert "SECRETKEY1" not in (tmp_path / "run.json").read_text(encoding="utf-8")
+    assert "boom" in caplog.text and "SECRETKEY1" not in caplog.text
 
 
 def test_run_once_and_status_commands(tmp_path, capsys):

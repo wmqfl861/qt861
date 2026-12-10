@@ -56,9 +56,11 @@ class GdeltCollector:
         received_at = self.now_fn()
         if response.status != 200:
             raise FetchError(f"HTTP {response.status}", http_status=response.status)
-        items = parse_artlist(response.content, default_lang=self.source.lang)
+        items, raw_count = parse_artlist_counted(response.content, default_lang=self.source.lang)
+        # A full page is judged on the rows GDELT returned, before duplicates and rows
+        # without a title or link are dropped: those still took a place on the page.
         return FetchResult(
-            items, received_at, 200, truncated=len(items) >= self.source.max_records
+            items, received_at, 200, truncated=raw_count >= self.source.max_records
         )
 
     def possible_gap(
@@ -76,9 +78,14 @@ class GdeltCollector:
 
 def parse_artlist(content: bytes, *, default_lang: str | None = None) -> list[Item]:
     """Parse an ArtList JSON response. GDELT reports errors as plain text, not JSON."""
+    return parse_artlist_counted(content, default_lang=default_lang)[0]
+
+
+def parse_artlist_counted(content: bytes, *, default_lang: str | None = None) -> tuple[list[Item], int]:
+    """Items, and the number of article rows GDELT returned before any were dropped."""
     text = content.decode("utf-8", errors="replace").strip()
     if not text:
-        return []
+        return [], 0
     try:
         data = json.loads(text)
     except ValueError:
@@ -88,7 +95,8 @@ def parse_artlist(content: bytes, *, default_lang: str | None = None) -> list[It
 
     items: list[Item] = []
     seen_keys: set[str] = set()
-    for article in data.get("articles") or []:
+    articles = data.get("articles") or []
+    for article in articles:
         if not isinstance(article, dict):
             continue
         url = canonical_url(article.get("url"))
@@ -109,7 +117,7 @@ def parse_artlist(content: bytes, *, default_lang: str | None = None) -> list[It
                 extra=extra,
             )
         )
-    return items
+    return items, len(articles) if isinstance(articles, list) else 0
 
 
 def _parse_seendate(value) -> datetime | None:
@@ -176,8 +184,8 @@ def backfill_gdelt(
         requests_made += 1
         if response.status != 200:
             raise FetchError(f"HTTP {response.status}", http_status=response.status)
-        items = parse_artlist(response.content, default_lang=source.lang)
-        if len(items) >= source.max_records and hi - lo > min_window:
+        items, raw_count = parse_artlist_counted(response.content, default_lang=source.lang)
+        if raw_count >= source.max_records and hi - lo > min_window:
             middle = lo + (hi - lo) / 2
             pending[:0] = [(lo, middle), (middle, hi)]
             continue

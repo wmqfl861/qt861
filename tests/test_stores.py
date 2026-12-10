@@ -96,6 +96,28 @@ def test_items_as_of_returns_newest_visible_version(news):
     assert [(v.title, v.version_no) for v in window] == [("v2", 2)]
 
 
+def test_repeat_inside_one_fetch_is_not_evidence_of_overlap(news):
+    # A paged list shifted by a new flash shows one entry twice in the same fetch.
+    stats = news.record_items("src", [item("1101", "a"), item("1100", "b"), item("1100", "b")],
+                              seen_at=ts("2026-12-09 10:00"), ingest_mode="live")
+    assert (stats.n_new, stats.n_duplicate, stats.n_known) == (2, 1, 0)
+    assert news.count_items() == 2
+
+
+def test_versions_in_window_keeps_every_version(news):
+    """History extraction must see the first version too: decisions between the two edits used it."""
+    news.record_items("src", [item("a", "v1")], seen_at=ts("2026-12-09 10:00"), ingest_mode="live")
+    news.record_items("src", [item("a", "v2")], seen_at=ts("2026-12-09 14:00"), ingest_mode="live")
+    news.record_items("src", [item("old", "O", published="2026-12-09 11:00")], seen_at=ts("2026-12-10 00:00"),
+                      ingest_mode="backfill")
+    window = news.versions_in_window(ts("2026-12-09 09:00"), ts("2026-12-09 23:00"))
+    assert [(v.item_key, v.version_no, v.available_at) for v in window] == [
+        ("a", 1, ts("2026-12-09 10:00")), ("old", 1, ts("2026-12-09 11:15")), ("a", 2, ts("2026-12-09 14:00"))]
+    # (start, end]: a version visible exactly at the start belongs to the window before.
+    later = news.versions_in_window(ts("2026-12-09 10:00"), ts("2026-12-09 14:00"))
+    assert [(v.item_key, v.version_no) for v in later] == [("old", 1), ("a", 2)]
+
+
 def test_backfill_never_adds_versions_to_known_items(news):
     news.record_items("src", [item("a", "live text")], seen_at=ts("2026-12-09 10:00"), ingest_mode="live")
     stats = news.record_items("src", [item("a", "edited", published="2026-12-09 09:00")], seen_at=ts("2026-12-10 00:00"), ingest_mode="backfill")

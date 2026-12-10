@@ -207,7 +207,8 @@ class Replay:
     def _extractor(self, news: NewsStore, research: ResearchStore, llm) -> Extractor:
         return Extractor(news, research, llm, self.instruments, model=self.models.extract_model,
                          effort=self.models.extract_effort, thinking_off=self.models.extract_thinking_off,
-                         backfill_delay=self.backfill_delay, exclude_sources=self.spec.exclude_sources, now=self._now)
+                         backfill_delay=self.backfill_delay, exclude_sources=self.spec.exclude_sources,
+                         credibility_caps=self.settings.get("ai.credibility_caps"), now=self._now)
 
     def estimate(self) -> dict:
         """Model cost of the whole replay before anything is spent (USD)."""

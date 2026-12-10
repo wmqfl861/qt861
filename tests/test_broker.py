@@ -188,3 +188,84 @@ def test_snapshot_uses_hourly_backfill_before_live_minutes(tmp_path):
     late = view.snapshot(ts("2026-01-08 12:00"))
     assert late["derivatives"]["dvol"] == 50.0  # live 1-minute values take over
     assert late["derivatives"]["dvol_change_1w"] == 5.0
+
+
+# ------------------------------------------------------------ review fixes (L12)
+
+
+def _write_measurements(folder: Path, rows: list[tuple[str, float]]) -> None:
+    """``(measured_at, offset_hours)`` pairs as the agent writes them."""
+    folder.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "measured_at_utc": [pd.Timestamp(ts(t)).isoformat() for t, _ in rows],
+        "server_epoch": [int(ts(t).timestamp() + h * 3600 + 2) for t, h in rows],
+        "symbol": ["BTCUSD"] * len(rows),
+    }).to_csv(folder / "server_time.csv", index=False)
+
+
+def test_old_odd_measurement_does_not_block_unrelated_imports(tmp_path):
+    market_dir = tmp_path / "market"
+    bars = exchange_bars("2026-01-12 00:00", 1440)
+    drop = tmp_path / "drop"
+    write_broker_export(drop, bars, offset_hours=2)
+    # A bad reading in June (a broker restart), one at the March switch weekend
+    # (a pre-switch tick: tolerated), and a good current one.
+    _write_measurements(drop, [("2025-06-01 12:00", 1), ("2026-03-08 07:30", 2), ("2026-01-12 23:00", 2)])
+    report = import_folder(drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-13 00:00"))
+    assert report.failed == [] and report.bars == 1440
+    checks = ServerClock("ny_close").check(read_server_time(drop / "server_time.csv"))
+    assert [c.ok for c in checks] == [False, True, True] and checks[1].near_switch
+
+    # The same June reading does block a June file: those bars would be an hour off.
+    june = exchange_bars("2025-06-01 00:00", 60)
+    june_drop = tmp_path / "june"
+    write_broker_export(june_drop, june, offset_hours=3)
+    _write_measurements(june_drop, [("2026-01-12 23:00", 2)])
+    (june_drop / "BTCUSD_spec.json").unlink()
+    (june_drop / "BTCUSD_ticks_202601.csv").unlink()
+    report = import_folder(june_drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-13 00:00"))
+    assert [name for name, _ in report.failed] == ["BTCUSD_M1_202601.csv"]
+    assert "UTC+01:00" in report.failed[0][1]
+
+
+def test_bad_file_is_set_aside_and_the_rest_imported(tmp_path):
+    market_dir = tmp_path / "market"
+    bars = exchange_bars("2026-01-12 00:00", 120)
+    drop = tmp_path / "drop"
+    write_broker_export(drop, bars, offset_hours=2)
+    (drop / "AAA_M1_bad.csv").write_text("when,price\n1,2\n")  # sorts first
+    report = import_folder(drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-13 00:00"))
+    assert [name for name, _ in report.failed] == ["AAA_M1_bad.csv"] and report.bars == 120
+    failed = list((drop / "imported" / "failed").glob("*/AAA_M1_bad.csv*"))
+    assert sorted(p.name for p in failed) == ["AAA_M1_bad.csv", "AAA_M1_bad.csv.error.txt"]
+    assert "missing column" in report.describe()
+
+
+def test_truncated_last_line_is_dropped(tmp_path):
+    market_dir = tmp_path / "market"
+    bars = exchange_bars("2026-01-12 00:00", 30)
+    drop = tmp_path / "drop"
+    write_broker_export(drop, bars, offset_hours=2)
+    path = drop / "BTCUSD_M1_202601.csv"
+    path.write_text(path.read_text() + "17672\n")  # the agent was still writing this line
+    report = import_folder(drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-13 00:00"))
+    assert report.bars == 30
+    folder = SeriesKey("broker", "mt5", "klines", "BTCUSD", "1m").folder(market_dir)
+    assert [p.name for p in folder.glob("*.parquet")] == ["2026-01.parquet"]
+
+
+def test_ticks_sharing_a_millisecond_are_all_kept(tmp_path):
+    market_dir = tmp_path / "market"
+    drop = tmp_path / "drop"
+    _write_measurements(drop, [("2026-01-12 23:00", 2)])
+    server_ms = int((ts("2026-01-12 10:00") + pd.Timedelta(hours=2)).timestamp() * 1000)
+    pd.DataFrame({"time_msc": [server_ms, server_ms, server_ms, server_ms + 1],
+                  "bid": [100.0, 100.5, 101.0, 101.5], "ask": [101.0, 101.5, 102.0, 102.5]}
+                 ).to_csv(drop / "BTCUSD_ticks_1.csv", index=False)
+    import_folder(drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-13 00:00"))
+    # Importing an overlapping export again adds nothing.
+    pd.DataFrame({"time_msc": [server_ms, server_ms], "bid": [100.0, 100.5], "ask": [101.0, 101.5]}
+                 ).to_csv(drop / "BTCUSD_ticks_2.csv", index=False)
+    import_folder(drop, market_dir, ServerClock("ny_close"), now=ts("2026-01-13 00:00"))
+    ticks = load_series(SeriesKey("broker", "mt5", "ticks", "BTCUSD"), market_dir, "time")
+    assert ticks["bid"].tolist() == [100.0, 100.5, 101.0, 101.5]

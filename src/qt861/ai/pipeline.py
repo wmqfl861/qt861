@@ -27,11 +27,11 @@ from ..clock import from_iso, to_iso, utc_now
 from ..config import Paths, Settings
 from ..store.news_db import ItemVersion, NewsStore
 from ..store.research_db import ResearchStore
-from ..store.signals import HorizonSignal, SignalRun, SignalStore
+from ..store.signals import MAX_LIVE_LAG, HorizonSignal, SignalRun, SignalStore
 from .aggregate import VERSION as BOTTOM_UP_VERSION
 from .aggregate import attention_z, bottom_up
 from .cluster import Clusterer, Event, importance
-from .extract import Extractor, ExtractStats
+from .extract import Extractor, ExtractStats, available_at
 from .llm import LLMClient, LLMError
 from .synth import HORIZONS, SynthContext, Synthesizer
 from .threads import ThreadKeeper
@@ -44,6 +44,13 @@ MAX_WINDOW = {"rolling": timedelta(hours=48), "daily": timedelta(hours=72)}
 #: windows with more events than one thread call takes).
 THREAD_LOOKBACK = timedelta(hours=72)
 EVENT_LIMIT = {"rolling": 40, "daily": 80}
+#: A live signal must be written within ``MAX_LIVE_LAG`` of its decision time. The model
+#: steps start only with this much time left (threads and synthesis, then synthesis alone);
+#: otherwise the code signal is all the decision writes.
+TIME_NEEDED = {"rolling": (timedelta(minutes=20), timedelta(minutes=12)),
+               "daily": (timedelta(minutes=30), timedelta(minutes=20))}
+#: Catch-up extraction runs before a live decision only this soon after its decision time.
+EXTRACT_BEFORE_DECISION = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -177,19 +184,45 @@ class Pipeline:
             raise LLMError("no model client configured")
         return Extractor(self.news, self.research, self.llm, self.instruments, model=self.models.extract_model,
                          effort=self.models.extract_effort, thinking_off=self.models.extract_thinking_off,
-                         backfill_delay=self.backfill_delay, exclude_sources=sorted(self.exclude), now=self._now)
+                         backfill_delay=self.backfill_delay, exclude_sources=sorted(self.exclude),
+                         credibility_caps=self.settings.get("ai.credibility_caps"), now=self._now)
 
     def extract_pending(self) -> ExtractStats:
-        return self.extractor().run_pending()
+        budget = self.extract_budget_left()
+        if budget is not None and budget <= 0:
+            stats = ExtractStats(stopped="daily AI budget for extraction used up")
+            logger.warning("extraction skipped: %s", stats.stopped)
+            return stats
+        return self.extractor().run_pending(max_cost_usd=budget)
+
+    def _spent_today(self) -> dict:
+        today = self._now().replace(hour=0, minute=0, second=0, microsecond=0)
+        return self.research.spend(since=today, run_label=self.run_label)
 
     def budget_left(self) -> float | None:
         """USD left today under ``ai.daily_budget_usd`` (live runs only)."""
         limit = self.settings.get("ai.daily_budget_usd")
         if limit is None or self.mode != "live":
             return None
-        today = self._now().replace(hour=0, minute=0, second=0, microsecond=0)
-        spent = sum(v["cost"] or 0 for v in self.research.spend(since=today, run_label=self.run_label).values())
-        return float(limit) - spent
+        return float(limit) - sum(v["cost"] or 0 for v in self._spent_today().values())
+
+    def extract_budget_left(self) -> float | None:
+        """Extraction may use ``ai.extract_budget_share`` of the daily budget, so that a
+        burst of news never leaves the decisions without their model steps."""
+        limit = self.settings.get("ai.daily_budget_usd")
+        if limit is None or self.mode != "live":
+            return None
+        spent = self._spent_today()
+        share = float(self.settings.get("ai.extract_budget_share", 0.3))
+        extract_spent = sum(v["cost"] or 0 for key, v in spent.items() if key.startswith("extract:"))
+        total_spent = sum(v["cost"] or 0 for v in spent.values())
+        return min(float(limit) * share - extract_spent, float(limit) - total_spent)
+
+    def live_time_left(self, as_of: datetime) -> timedelta | None:
+        """Time left to write a live signal for ``as_of`` (None outside live runs)."""
+        if self.mode != "live":
+            return None
+        return as_of + MAX_LIVE_LAG - self._now()
 
     def market_snapshot(self, instrument, as_of: datetime) -> dict:
         from ..market.snapshot import MarketView
@@ -240,8 +273,36 @@ class Pipeline:
         # One day of overlap picks up items whose extraction finished after the last pass.
         start = (from_iso(last) - timedelta(days=1)) if last else as_of - timedelta(days=7)
         rows = self._extraction_rows(instrument, start, as_of)
-        self.clusterer.add(instrument.code, rows, self.categories, self._now())
-        self.research.set_cursor(name, to_iso(as_of), self._now())
+        # Older items extracted since the last pass (a model outage, an item that kept
+        # failing, history extracted later) join their events too, however late.
+        passed_at = self.research.get_cursor(f"clustered_at:{self.run_label}:{instrument.code}")
+        if last and passed_at:
+            rows += self._late_rows(instrument, start, as_of, from_iso(passed_at) - timedelta(minutes=5))
+        pass_time = self._now()
+        self.clusterer.add(instrument.code, rows, self.categories, pass_time)
+        self.research.set_cursor(name, to_iso(as_of), pass_time)
+        self.research.set_cursor(f"clustered_at:{self.run_label}:{instrument.code}", to_iso(pass_time), pass_time)
+
+    def _late_rows(self, instrument, start: datetime, as_of: datetime, created_after: datetime) -> list[dict]:
+        ids = self.research.extraction_ids_created_after(self.models.extract_model, self.extractor_prompt_version(),
+                                                         created_after)
+        if not ids:
+            return []
+        rows = self.research.extractions_for(ids, self.models.extract_model, self.extractor_prompt_version())
+        out = []
+        for item in self.news.versions_by_ids(ids):
+            seen = available_at(item, self.backfill_delay)
+            if seen is None or seen > start or seen > as_of:  # newer ones are in the window already
+                continue
+            if item.source_id in self.exclude or (self.item_filter is not None and not self.item_filter(item, as_of)):
+                continue
+            row = rows.get(item.item_version_id)
+            if not row or not row["relevant"] or instrument.code not in row["instruments"]:
+                continue
+            row = dict(row)
+            row["available_at"] = to_iso(seen)
+            out.append(row)
+        return out
 
     def _window_start(self, instrument, kind: str, as_of: datetime) -> datetime:
         """News since the previous run of this kind; the first run looks back the longest."""
@@ -268,11 +329,14 @@ class Pipeline:
         if kind not in WINDOWS:
             raise ValueError(f"unknown kind {kind}")
         results = []
-        if extract and self.llm is not None:
+        left = self.live_time_left(as_of)
+        if extract and self.llm is not None and (left is None or MAX_LIVE_LAG - left <= EXTRACT_BEFORE_DECISION):
+            # A late catch-up run leaves the backlog to the extraction job: the decision
+            # must be written within the hour.
             try:
                 stats = self.extract_pending()
                 logger.info("extract: %s", stats.describe())
-            except LLMError as exc:
+            except Exception as exc:
                 logger.warning("extraction failed, continuing with what is stored: %s", exc)
         for instrument in self.instruments:
             if not instrument.enabled:
@@ -313,12 +377,21 @@ class Pipeline:
         if self.llm is not None and not use_model:
             result.warnings.append("daily AI budget used up: only the code signal was written")
             logger.warning("daily AI budget used up: only the code signal runs at %s", to_iso(as_of))
+        need_all, need_synth = TIME_NEEDED[kind]
+        left = self.live_time_left(as_of)
+        if use_model and left is not None and left < need_all:
+            # Paid model calls whose signal would be refused as too late: skip them.
+            result.warnings.append(f"too late for the model steps ({_minutes(left)} left to write a live "
+                                   "signal): only the code signal was written")
+            logger.warning("%s %s at %s: too late for the model steps", instrument.code, kind, to_iso(as_of))
+            use_model = False
         if not use_model:
             result.events = len(self.clusterer.events_as_of(instrument.code, window_start, as_of))
             return result
 
-        # 2. Threads. If this step fails the stored threads stay as they were and the
-        #    synthesis still runs; the events stay unassigned and are retried next time.
+        # 2. Threads. If this step fails, whatever the error, the stored threads stay as
+        #    they were and the synthesis still runs; the events stay unassigned and are
+        #    retried next time.
         keeper = ThreadKeeper(self.research, self.llm, self.run_label, model=self.models.threads_model,
                               effort=self.models.threads_effort, now=self._now)
         pending = self.clusterer.events_as_of(instrument.code, as_of - THREAD_LOOKBACK, as_of)
@@ -326,13 +399,19 @@ class Pipeline:
             outcome = keeper.update(as_of, instrument.code, pending, _market_line(market), self.source_weights)
             result.cost_usd += outcome.cost_usd
             result.threads_changed = outcome.changed + outcome.opened
-        except LLMError as exc:
-            result.warnings.append(f"thread update failed: {exc}")
-            logger.warning("thread update failed at %s: %s", to_iso(as_of), exc)
+        except Exception as exc:
+            result.warnings.append(f"thread update failed: {type(exc).__name__}: {exc}")
+            logger.warning("thread update failed at %s: %s: %s", to_iso(as_of), type(exc).__name__, exc)
         events = self.clusterer.events_as_of(instrument.code, window_start, as_of)
         result.events = len(events)
+        left = self.live_time_left(as_of)
+        if left is not None and left < need_synth:
+            result.warnings.append(f"too late for the synthesis ({_minutes(left)} left to write a live signal)")
+            logger.warning("%s %s at %s: too late for the synthesis", instrument.code, kind, to_iso(as_of))
+            return result
 
-        # 3. Synthesis: state update and the frozen top-down signal.
+        # 3. Synthesis: freeze the top-down signal first, then store the new state. A
+        #    refused signal leaves the state as it was, so a retry starts from the same state.
         context = self._context(instrument, kind, as_of, window_start, events, market, attention)
         model = self.models.rolling_model if kind == "rolling" else self.models.daily_model
         effort = self.models.rolling_effort if kind == "rolling" else self.models.daily_effort
@@ -341,7 +420,13 @@ class Pipeline:
         outcome = synth.run(context)
         result.cost_usd += outcome.cost_usd
         result.signals = outcome.signals
-        result.signal_run_ids.append(self._write_top_down(instrument, kind, as_of, outcome, attention, max_seen))
+        try:
+            run_id = self._write_top_down(instrument, kind, as_of, outcome, attention, max_seen)
+        except Exception as exc:
+            synth.fail(outcome, exc)
+            raise
+        synth.commit(outcome, run_id)
+        result.signal_run_ids.append(run_id)
         if kind != "daily":
             return result
 
@@ -418,7 +503,8 @@ class Pipeline:
             as_of=as_of, instrument=instrument.code, kind=kind, mode=self.mode, model_id=outcome.model_id,
             prompt_version=outcome.prompt_version, valid_until=self._valid_until(instrument, kind, as_of),
             signals=[HorizonSignal(h, s[f"bias_{h}"], s[f"conviction_{h}"]) for h in HORIZONS],
-            max_input_seen_at=min(max_seen, as_of) if max_seen else None, regime=s.get("regime"),
+            # Never clipped to as_of: a later input must fail the store's look-ahead check.
+            max_input_seen_at=max_seen, regime=s.get("regime"),
             event_risk=s.get("event_risk"), novelty=s.get("novelty"), attention_z=attention,
             dispersion=s.get("dispersion"), rationale=str(outcome.main.get("rationale") or "")[:4000],
             extra={"run_label": self.run_label, "samples": len(outcome.samples),
@@ -436,7 +522,7 @@ class Pipeline:
             prompt_version=f"{self.models.extract_model}/{self.extractor_prompt_version()}",
             valid_until=self._valid_until(instrument, "bottom_up", as_of),
             signals=[HorizonSignal(h, values[h]["score"], values[h]["conviction"]) for h in HORIZONS],
-            max_input_seen_at=min(max_seen, as_of) if max_seen else None, attention_z=attention,
+            max_input_seen_at=max_seen, attention_z=attention,
             extra={"run_label": self.run_label, "events_used": values["events_used"], "scale": values["scale"],
                    "net": {h: values[h]["net"] for h in HORIZONS}},
         )
@@ -449,6 +535,10 @@ class Pipeline:
                 self.signals.export_csv(target, mode="live")
             except OSError as exc:
                 logger.warning("signal export to %s failed: %s", target, exc)
+
+
+def _minutes(delta: timedelta) -> str:
+    return f"{max(delta.total_seconds(), 0) / 60:.0f} min"
 
 
 def _market_line(market: dict) -> str:

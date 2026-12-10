@@ -49,6 +49,8 @@ def purpose_of(params) -> str:
     for key, name in (("relevant", "extract"), ("assignments", "threads"), ("section_updates", "synth"),
                       ("divergences", "rebuild"), ("x", "test")):
         if key in props:
+            if name == "synth" and "Task: signals only" in user_text(params):
+                return "sample"  # same schema as the main call (shared cache), different task line
             return name
     return "sample"
 

@@ -104,7 +104,9 @@ class Event:
         total = sum(m.cred * weights.get(m.cat, 0.7) for m in members) or 1.0
         direction = sum(m.dir * m.cred * weights.get(m.cat, 0.7) for m in members) / total
         credible = [m for m in members if m.cred >= 0.5] or members
-        lead = max(members, key=lambda m: (m.cred * m.strength, -m.id))
+        # The title comes from the most trustworthy strong report, weighted by source type,
+        # so a post cannot put its own words on top of an official event.
+        lead = max(members, key=lambda m: (m.cred * m.strength * weights.get(m.cat, 0.7), -m.id))
         return {
             "event_id": self.event_id,
             "instrument": self.instrument,
@@ -158,7 +160,7 @@ def member_from_extraction(row: dict, category: str) -> Member:
     return Member(
         id=int(row["item_version_id"]), at=row["available_at"], src=row["source_id"], cat=category,
         dir=float(row.get("direction") or 0), strength=float(row.get("strength") or 0),
-        cred=float(row.get("credibility") or 0.5), hz=row.get("horizon") or "days",
+        cred=0.5 if row.get("credibility") is None else float(row["credibility"]), hz=row.get("horizon") or "days",
         claim=row.get("claim_type") or "opinion", key=_event_key(row), ents=list(row.get("entities") or []),
         summary=row.get("summary") or "", novelty=_novelty_hint(row),
         ik=f"{row['source_id']}/{row.get('item_key', '')}",
@@ -180,10 +182,15 @@ def _novelty_hint(row: dict) -> str:
 
 
 def match_score(event: Event, member: Member, event_type: str) -> float:
+    ents = _jaccard(event.entities, {e.lower() for e in member.ents})
+    if member.cat != "official" and any(m.cat == "official" for m in event.members):
+        # The event_key is the model's reading of untrusted text: joining an official
+        # event takes the same event type and shared entities as well.
+        if event.event_type != event_type or ents == 0.0:
+            return 0.0
     if member.key and any(m.key == member.key for m in event.members):
         return 1.0
     key = _jaccard(event.key_tokens, _tokens(member.key))
-    ents = _jaccard(event.entities, {e.lower() for e in member.ents})
     return 0.55 * key + 0.30 * ents + (0.15 if event.event_type == event_type else 0.0)
 
 

@@ -144,10 +144,17 @@ class IngestStats:
     n_new: int = 0
     n_changed: int = 0
     n_unchanged: int = 0
+    #: Entries repeated inside the same fetch (counted once).
+    n_duplicate: int = 0
 
     @property
     def n_known(self) -> int:
-        """Entries of this fetch that the archive already held (changed or not)."""
+        """Entries of this fetch that the archive held before the fetch (changed or not).
+
+        Collectors decide from this whether their window rolled over (no overlap with what
+        is stored means items may have been missed), so a repeat inside the same response
+        must not count: it is not evidence of overlap with the archive.
+        """
         return self.n_changed + self.n_unchanged
 
 
@@ -295,11 +302,18 @@ class NewsStore:
         if ingest_mode not in INGEST_MODES:
             raise ValueError(f"unknown ingest_mode {ingest_mode!r}")
         seen = to_iso(seen_at)
-        n_new = n_changed = n_unchanged = 0
+        n_new = n_changed = n_unchanged = n_duplicate = 0
+        in_this_fetch: set[str] = set()
         with self._tx():
             for item in items:
                 if not item.key:
                     raise ValueError(f"{source_id}: item without a key: {item.title!r}")
+                if item.key in in_this_fetch:
+                    # The same entry twice in one response (a feed repeating a GUID, a new
+                    # flash shifting a paged list): keep the first, never count it as known.
+                    n_duplicate += 1
+                    continue
+                in_this_fetch.add(item.key)
                 digest = content_hash(item.title, item.text)
                 latest = self._conn.execute(
                     """
@@ -336,7 +350,7 @@ class NewsStore:
                         if item.extra else None,
                     ),
                 )
-        return IngestStats(len(items), n_new, n_changed, n_unchanged)
+        return IngestStats(len(items), n_new, n_changed, n_unchanged, n_duplicate)
 
     def log_fetch(
         self,
@@ -443,6 +457,37 @@ class NewsStore:
         ).fetchall()
         return [_row_to_version(row) for row in rows]
 
+    def versions_in_window(
+        self, start: datetime, end: datetime, *, backfill_delay: timedelta = timedelta(minutes=15)
+    ) -> list[ItemVersion]:
+        """Every stored version that became visible in ``(start, end]``, oldest first.
+
+        Unlike :meth:`items_as_of`, an item edited later in the window keeps its earlier
+        versions: each one is what the decisions between two edits saw. History
+        extraction reads them all, as the live path does.
+        """
+        params = {
+            "start": to_iso(start), "end": to_iso(end),
+            "start_pub": to_iso(start - backfill_delay), "end_pub": to_iso(end - backfill_delay),
+            "delay": f"+{backfill_delay.total_seconds():.3f} seconds",
+        }
+        rows = self._conn.execute(
+            """
+            SELECT r.*,
+                   CASE WHEN r.ingest_mode = 'backfill'
+                        THEN strftime('%Y-%m-%dT%H:%M:%fZ', r.published_at, :delay)
+                        ELSE r.first_seen_at
+                   END AS available_at
+            FROM raw_items r
+            WHERE (r.ingest_mode != 'backfill' AND r.first_seen_at > :start AND r.first_seen_at <= :end)
+               OR (r.ingest_mode = 'backfill' AND r.published_at > :start_pub
+                   AND r.published_at <= :end_pub)
+            ORDER BY available_at, item_version_id
+            """,
+            params,
+        ).fetchall()
+        return [_row_to_version(row) for row in rows]
+
     def versions(self, source_id: str, item_key: str) -> list[ItemVersion]:
         """Every stored version of one item, oldest first."""
         rows = self._conn.execute(
@@ -481,6 +526,26 @@ class NewsStore:
             (item_version_id, limit),
         ).fetchall()
         return [_row_to_version(row) for row in rows]
+
+    def versions_by_ids(self, ids: Sequence[int]) -> list[ItemVersion]:
+        """The given versions, in id order (unknown ids are skipped)."""
+        out: list[ItemVersion] = []
+        unique = sorted(set(int(i) for i in ids))
+        for start in range(0, len(unique), 500):
+            chunk = unique[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT * FROM raw_items WHERE item_version_id IN ({marks}) ORDER BY item_version_id", chunk
+            ).fetchall()
+            out.extend(_row_to_version(row) for row in rows)
+        return out
+
+    def first_version_id_seen_since(self, when: datetime) -> int:
+        """The first version stored at or after ``when`` (one past the last if none)."""
+        row = self._conn.execute(
+            "SELECT MIN(item_version_id) AS m FROM raw_items WHERE first_seen_at >= ?", (to_iso(when),)
+        ).fetchone()
+        return int(row["m"]) if row["m"] is not None else self.max_version_id() + 1
 
     def max_version_id(self) -> int:
         row = self._conn.execute("SELECT MAX(item_version_id) AS m FROM raw_items").fetchone()

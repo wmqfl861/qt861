@@ -18,12 +18,14 @@ import json
 import logging
 import os
 import threading
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
 from ..clock import to_iso, utc_now
+from ..collect.http import redact
 
 logger = logging.getLogger("qt861.run")
 
@@ -165,8 +167,9 @@ class Lane(threading.Thread):
             ok, error = True, None
             logger.info("%s: %s", job.name, summary or "done")
         except Exception as exc:  # one job failing never stops the lane
-            ok, summary, error = False, None, f"{type(exc).__name__}: {exc}"[:500]
-            logger.exception("%s failed", job.name)
+            # Error text goes to the log, status/run.json and the backups: no keys in it.
+            ok, summary, error = False, None, redact(f"{type(exc).__name__}: {exc}")[:500]
+            logger.error("%s failed\n%s", job.name, redact(traceback.format_exc()).rstrip())
         self.due[job.name] = job.next_due(due, self._now())
         status = self.status.jobs.get(job.name) or JobStatus()
         self.status.update(job.name, runs=status.runs + 1, failures=status.failures + (0 if ok else 1),

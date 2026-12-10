@@ -8,8 +8,11 @@ window: a replay is free of memorised hindsight only after this date (plan, "各
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import date
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,9 @@ MODELS: dict[str, ModelInfo] = {
         ModelInfo("claude-haiku-5-5", 0.10, 0.50, 0.01, date(2026, 6, 30), True, "default_on", False,
                   long_context_threshold=100_000, long_input_usd=0.50, long_output_usd=2.50),
         ModelInfo("claude-sonnet-5-5", 2.0, 10.0, 0.10, date(2026, 6, 30), True, "always", True),
+        # A server-side fallback target of Opus 5.5 and Fable 5.2: priced so that a reply it
+        # serves is billed right (training data to May 2026, per its model page).
+        ModelInfo("claude-opus-5", 5.0, 25.0, 0.50, date(2026, 5, 31), True, "default_on", True),
         ModelInfo("claude-opus-4-8", 5.0, 25.0, 0.50, date(2026, 1, 31), True, "adaptive", False),
         ModelInfo("claude-sonnet-5", 2.0, 10.0, 0.20, date(2026, 1, 31), True, "always", False),
         ModelInfo("claude-opus-4-6", 5.0, 25.0, 0.50, date(2025, 8, 31), True, "adaptive", False),
@@ -67,6 +73,30 @@ def model_info(model_id: str) -> ModelInfo:
         return MODELS[model_id]
     except KeyError:
         raise KeyError(f"unknown model {model_id!r}; add it to qt861/ai/models.py with its prices") from None
+
+
+_warned: set[str] = set()
+
+
+def billing_info(model_id: str | None) -> ModelInfo:
+    """Prices for a model that answered a call: never raises.
+
+    The API may serve a request with a model this table does not list (a server-side
+    fallback target added after this file was written). The call was billed all the same,
+    so it is counted at the highest listed rates, which keeps the spending caps on the
+    safe side, and a warning asks for the table to be updated.
+    """
+    info = MODELS.get(model_id or "")
+    if info is not None:
+        return info
+    if model_id not in _warned:
+        _warned.add(model_id)
+        logger.warning("model %r is not in qt861/ai/models.py: its calls are counted at the highest "
+                       "listed prices until it is added", model_id)
+    dearest = max(MODELS.values(), key=lambda m: (m.output_usd, m.input_usd))
+    return ModelInfo(model_id or "unknown", dearest.input_usd, dearest.output_usd,
+                     max(m.cache_read_usd for m in MODELS.values()), dearest.training_cutoff,
+                     effort=False, thinking="always", fallbacks=False)
 
 
 def clean_after(*model_ids: str) -> date:

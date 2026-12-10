@@ -49,6 +49,9 @@ ai:
   # (bottom-up) signal but skip the model steps until the next day. Plan budget: about
   # 350 USD a month in total, of which the AI share is about 200.
   daily_budget_usd: 12
+  # Share of that cap the 10-minute extraction may use, so that a burst of news never
+  # leaves the decisions without their model steps.
+  extract_budget_share: 0.3
   # The weekly drift check (rebuild of the state from the threads) runs with the daily
   # synthesis on this weekday (0 = Monday ... 6 = Sunday).
   rebuild_weekday: 6
@@ -62,6 +65,9 @@ ai:
   decay_half_life_hours: {intraday: 6, days: 48, weeks: 240, months: 720}
   # Source weights for the bottom-up aggregate (by source category).
   source_weights: {official: 1.0, media: 0.7, index: 0.4, social: 0.6, person: 0.8, flash: 0.6}
+  # Highest credibility the extraction may give an item, by source category: a web page
+  # or a post cannot pass itself off as an official source.
+  credibility_caps: {official: 1.0, media: 0.9, person: 0.8, social: 0.8, flash: 0.7, index: 0.6}
   # Bottom-up score = tanh(net / scale): a net of 1.5 strong, credible, fresh items gives 0.76.
   bottom_up_scale: 1.5
 

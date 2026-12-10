@@ -171,6 +171,10 @@ def series_files(
     return found
 
 
+#: Datasets where several rows can share a timestamp, and the column that tells them apart.
+UNIQUE_COLUMNS = {"aggTrades": "agg_trade_id", "ticks": "time_key"}
+
+
 def load_series(
     key: SeriesKey,
     market_dir: Path,
@@ -179,8 +183,17 @@ def load_series(
     start: datetime | None = None,
     end: datetime | None = None,
     columns: list[str] | None = None,
+    unique_col: str | None = None,
 ) -> pd.DataFrame:
-    """Rows with ``start <= time_col < end``, archive preferred over live, sorted by time."""
+    """Rows with ``start <= time_col < end``, archive preferred over live, sorted by time.
+
+    Duplicates are dropped on ``unique_col`` (by default the dataset's entry in
+    :data:`UNIQUE_COLUMNS`, else the time column): trades and ticks can share a
+    millisecond and must all be kept.
+    """
+    unique_col = unique_col or UNIQUE_COLUMNS.get(key.dataset)
+    if columns is not None and unique_col is not None and unique_col not in columns:
+        columns = [*columns, unique_col]
     files = series_files(key, market_dir, start, end)
     if not files:
         return pd.DataFrame(columns=columns or [time_col])
@@ -199,7 +212,10 @@ def load_series(
         frame = frame[frame[time_col] >= pd.Timestamp(start)]
     if end is not None:
         frame = frame[frame[time_col] < pd.Timestamp(end)]
-    frame = frame.sort_values([time_col, "_live"]).drop_duplicates(time_col, keep="first")
+    if unique_col is not None and unique_col in frame.columns:
+        frame = frame.sort_values([time_col, unique_col, "_live"]).drop_duplicates(unique_col, keep="first")
+    else:
+        frame = frame.sort_values([time_col, "_live"]).drop_duplicates(time_col, keep="first")
     return frame.drop(columns="_live").reset_index(drop=True)
 
 

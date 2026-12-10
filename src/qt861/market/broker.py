@@ -21,7 +21,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -45,16 +46,30 @@ class ServerTimeError(ValueError):
 # ------------------------------------------------------------------ server clock
 
 
+#: A measurement that disagrees with the rule is tolerated when the rule itself changes
+#: offset within this long of it: brokers often switch their clock at the weekend restart
+#: rather than at 02:00 New York time, and an hourly measurement may use a tick from just
+#: before the switch.
+SWITCH_TOLERANCE = timedelta(hours=48)
+#: Measurements always checked, whatever the file's time range: the rule must hold now.
+RECENT_CHECK = timedelta(days=7)
+#: Measurements this close to a file's time range are checked for that file.
+RANGE_MARGIN = timedelta(days=2)
+#: Timestamps outside this range are damaged rows (e.g. a truncated last line read as 1970).
+EARLIEST_PLAUSIBLE = datetime(2000, 1, 1)
+
+
 @dataclass(frozen=True)
 class OffsetCheck:
     measured_at: datetime
     measured: timedelta
     expected: timedelta
     stale: bool
+    near_switch: bool = False
 
     @property
     def ok(self) -> bool:
-        return self.stale or self.measured == self.expected
+        return self.stale or self.measured == self.expected or self.near_switch
 
 
 class ServerClock:
@@ -112,7 +127,10 @@ class ServerClock:
             raw = timedelta(seconds=float(row.raw_offset_seconds))
             rounded = timedelta(minutes=30 * round(raw.total_seconds() / 1800))
             stale = abs((raw - rounded).total_seconds()) > 300
-            out.append(OffsetCheck(measured_at, rounded, self.offset_at(measured_at), stale))
+            expected = self.offset_at(measured_at)
+            near = rounded != expected and rounded in (
+                self.offset_at(measured_at - SWITCH_TOLERANCE), self.offset_at(measured_at + SWITCH_TOLERANCE))
+            out.append(OffsetCheck(measured_at, rounded, expected, stale, near))
         return out
 
 
@@ -128,6 +146,35 @@ def read_server_time(path: Path) -> pd.DataFrame:
     raw = server_epoch - measured.map(lambda moment: moment.timestamp()).astype("float64")
     return pd.DataFrame({"measured_at_utc": measured, "raw_offset_seconds": raw,
                          "symbol": frame.get("symbol", pd.Series([""] * len(frame)))})
+
+
+def relevant_measurements(measurements: pd.DataFrame | None, *, start: datetime | None = None,
+                          end: datetime | None = None, now: datetime | None = None) -> pd.DataFrame | None:
+    """The measurements that bear on data in ``[start, end]``: those near that range, and
+    the recent ones (the rule must hold now). One old odd measurement then never blocks
+    imports of unrelated months."""
+    if measurements is None or measurements.empty:
+        return measurements
+    times = pd.to_datetime(measurements["measured_at_utc"], utc=True)
+    mask = times >= pd.Timestamp(now or utc_now()) - RECENT_CHECK
+    if start is not None and end is not None:
+        mask |= (times >= pd.Timestamp(start) - RANGE_MARGIN) & (times <= pd.Timestamp(end) + RANGE_MARGIN)
+    return measurements[mask]
+
+
+def load_measurements(drop_folder: Path | None, market_dir: Path, broker: str = "mt5") -> pd.DataFrame | None:
+    """Every stored measurement plus the agent's current ``server_time.csv`` (not written)."""
+    frames = []
+    history = Path(market_dir) / BROKER_SOURCE / broker / "server_time.parquet"
+    if history.is_file():
+        frames.append(pd.read_parquet(history))
+    current = Path(drop_folder) / "server_time.csv" if drop_folder is not None else None
+    if current is not None and current.is_file():
+        frames.append(read_server_time(current))
+    if not frames:
+        return None
+    merged = pd.concat(frames, ignore_index=True)
+    return merged.drop_duplicates("measured_at_utc").sort_values("measured_at_utc").reset_index(drop=True)
 
 
 def verify_clock(clock: ServerClock, measurements: pd.DataFrame | None) -> list[OffsetCheck]:
@@ -156,42 +203,60 @@ def _fmt(delta: timedelta) -> str:
 
 
 def _server_times(values: pd.Series) -> pd.Series:
-    """Epoch seconds (MT5 ``time``), epoch ms, or text like ``2026.12.09 10:00``."""
+    """Epoch seconds (MT5 ``time``), epoch ms, or text like ``2026.12.09 10:00``.
+
+    Unreadable values become NaT (and the row is dropped later)."""
     text = values.astype(str).str.strip()
     if text.str.fullmatch(r"\d+(\.\d+)?").all():
         numbers = pd.to_numeric(text)
         top = numbers.max()
         unit = "us" if top > 1e14 else "ms" if top > 1e11 else "s"
         return pd.to_datetime(numbers, unit=unit)  # naive: these are server wall-clock times
-    return pd.to_datetime(text.str.replace(".", "-", regex=False), format="mixed")
+    return pd.to_datetime(text.str.replace(".", "-", regex=False), format="mixed", errors="coerce")
 
 
-def read_bars(path: Path) -> pd.DataFrame:
-    frame = pd.read_csv(path, dtype=str)
+def _number(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame:
+        return pd.Series(np.nan, index=frame.index, dtype="float64")
+    return pd.to_numeric(frame[column], errors="coerce").astype("float64")
+
+
+def _plausible(out: pd.DataFrame, required: Sequence[str], now: datetime | None) -> pd.DataFrame:
+    """Drop damaged rows: a missing price, or a time no export can have (a line cut off
+    while the agent was still writing becomes a 1970 timestamp)."""
+    latest = (now or utc_now()).replace(tzinfo=None) + timedelta(days=2)
+    times = out["server_time"]
+    good = out[list(required)].notna().all(axis=1) & times.notna()
+    good &= (times >= EARLIEST_PLAUSIBLE) & (times <= latest)
+    return out[good].reset_index(drop=True)
+
+
+def read_bars(path: Path, *, now: datetime | None = None) -> pd.DataFrame:
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
     frame.columns = [c.strip().lower() for c in frame.columns]
     required = ("time", "open", "high", "low", "close")
     missing = [c for c in required if c not in frame.columns]
     if missing:
         raise ValueError(f"{path}: missing column(s) {', '.join(missing)}")
+    frame = frame[frame["time"].notna()]
     out = pd.DataFrame({"server_time": _server_times(frame["time"])})
-    for column in ("open", "high", "low", "close"):
-        out[column] = pd.to_numeric(frame[column]).astype("float64")
-    for column in ("tick_volume", "spread", "real_volume"):
-        out[column] = pd.to_numeric(frame[column]).astype("float64") if column in frame else np.nan
-    return out
+    for column in ("open", "high", "low", "close", "tick_volume", "spread", "real_volume"):
+        out[column] = _number(frame, column).to_numpy()
+    return _plausible(out, ("open", "high", "low", "close"), now)
 
 
-def read_ticks(path: Path) -> pd.DataFrame:
-    frame = pd.read_csv(path, dtype=str)
+def read_ticks(path: Path, *, now: datetime | None = None) -> pd.DataFrame:
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
     frame.columns = [c.strip().lower() for c in frame.columns]
     column = "time_msc" if "time_msc" in frame.columns else "time"
     if column not in frame.columns or "bid" not in frame.columns or "ask" not in frame.columns:
         raise ValueError(f"{path}: needs time_msc (or time), bid and ask")
+    frame = frame[frame[column].notna()]
     out = pd.DataFrame({"server_time": _server_times(frame[column])})
     for name in ("bid", "ask", "last", "volume", "volume_real"):
-        out[name] = pd.to_numeric(frame[name]).astype("float64") if name in frame else np.nan
-    out["flags"] = pd.to_numeric(frame["flags"]).astype("int64") if "flags" in frame else 0
-    return out
+        out[name] = _number(frame, name).to_numpy()
+    out["flags"] = _number(frame, "flags").fillna(0).astype("int64").to_numpy() if "flags" in frame else 0
+    return _plausible(out, ("bid", "ask"), now)
 
 
 # ------------------------------------------------------------------------ import
@@ -204,25 +269,45 @@ class ImportReport:
     ticks: int = 0
     specs: int = 0
     dropped_ambiguous: int = 0
+    #: distinct server-time measurements the rule was checked against
     checks: int = 0
+    #: ``(file name, error)`` of files moved to ``imported/failed/`` instead.
+    failed: list = field(default_factory=list)
+    _checked: set = field(default_factory=set, repr=False)
+
+    def note_checks(self, checks: list[OffsetCheck]) -> None:
+        self._checked.update(c.measured_at for c in checks)
+        self.checks = len(self._checked)
 
     def describe(self) -> str:
         text = (f"{self.files} file(s): {self.bars} bars, {self.ticks} ticks, {self.specs} spec(s); "
                 f"server time checked against {self.checks} measurement(s)")
         if self.dropped_ambiguous:
             text += f"; {self.dropped_ambiguous} row(s) dropped in DST-ambiguous hours"
+        if self.failed:
+            text += f"; {len(self.failed)} file(s) failed: " + "; ".join(f"{n}: {e}" for n, e in self.failed)
         return text
 
 
 def _merge_partitioned(key: SeriesKey, market_dir: Path, frame: pd.DataFrame, time_col: str,
-                       fmt: str, note: dict) -> None:
+                       fmt: str, note: dict, unique_col: str | None = None) -> None:
     folder = key.folder(market_dir)
     for period, part in frame.groupby(frame[time_col].dt.strftime(fmt)):
         path = folder / f"{period}.parquet"
         if path.is_file():
             part = pd.concat([pd.read_parquet(path), part], ignore_index=True)
-        part = part.drop_duplicates(time_col, keep="last").sort_values(time_col)
+        part = part.drop_duplicates(unique_col or time_col, keep="last").sort_values(
+            [time_col, unique_col] if unique_col else time_col)
         write_parquet(path, part.reset_index(drop=True), {**note, "rows": len(part)})
+
+
+def _check_file_clock(clock: ServerClock, measurements: pd.DataFrame | None, utc_times: pd.Series,
+                      now: datetime) -> list[OffsetCheck]:
+    """Check the rule against the measurements that bear on one file's time range."""
+    times = utc_times.dropna()
+    start, end = (times.min(), times.max()) if len(times) else (None, None)
+    relevant = relevant_measurements(measurements, start=start, end=end, now=now)
+    return verify_clock(clock, relevant)
 
 
 def import_folder(folder: Path, market_dir: Path, clock: ServerClock, *, archive: bool = True,
@@ -231,19 +316,18 @@ def import_folder(folder: Path, market_dir: Path, clock: ServerClock, *, archive
     folder = Path(folder)
     report = ImportReport()
     now = now or utc_now()
-    measurements = None
     time_file = folder / "server_time.csv"
     if time_file.is_file():
         # The agent keeps appending to this file, so it stays in place; a copy of every
         # measurement is kept with the broker data.
-        measurements = read_server_time(time_file)
-        report.checks = len(verify_clock(clock, measurements))
         history = Path(market_dir) / BROKER_SOURCE / broker / "server_time.parquet"
-        if history.is_file():
-            measurements = pd.concat([pd.read_parquet(history), measurements], ignore_index=True)
-        merged = measurements.drop_duplicates("measured_at_utc").sort_values("measured_at_utc")
-        write_parquet(history, merged.reset_index(drop=True), {"server_tz": clock.rule})
+        merged = load_measurements(folder, market_dir, broker)
+        write_parquet(history, merged, {"server_tz": clock.rule})
+    measurements = load_measurements(None, market_dir, broker)
+    # The rule must hold now; a measurement long ago only matters for data from then.
+    report.note_checks(verify_clock(clock, relevant_measurements(measurements, now=now)))
     done: list[Path] = []
+    failed: list[Path] = []
     for path in sorted(folder.iterdir()):
         name = path.name
         match = re.match(r"^([A-Za-z0-9._#-]+?)_(M1|ticks|spec)(?:_.*)?\.(csv|json)$", name)
@@ -251,45 +335,65 @@ def import_folder(folder: Path, market_dir: Path, clock: ServerClock, *, archive
             continue
         symbol, kind = match.group(1), match.group(2)
         note = {"source_file": name, "imported_at": now.isoformat(), "server_tz": clock.rule}
-        if kind == "M1":
-            bars = read_bars(path)
-            bars["open_time"] = clock.to_utc(bars["server_time"]).astype("datetime64[ms, UTC]")
-            report.dropped_ambiguous += int(bars["open_time"].isna().sum())
-            bars = bars.dropna(subset=["open_time"])
-            columns = ["open_time", "open", "high", "low", "close", "tick_volume", "spread",
-                       "real_volume", "server_time"]
-            key = SeriesKey(BROKER_SOURCE, broker, "klines", symbol, "1m")
-            _merge_partitioned(key, market_dir, bars[columns], "open_time", "%Y-%m", note)
-            report.bars += len(bars)
-        elif kind == "ticks":
-            ticks = read_ticks(path)
-            ticks["time"] = clock.to_utc(ticks["server_time"]).astype("datetime64[ms, UTC]")
-            report.dropped_ambiguous += int(ticks["time"].isna().sum())
-            ticks = ticks.dropna(subset=["time"])
-            # Several ticks can share a millisecond: keep them all, key by (time, sequence).
-            ticks["seq"] = ticks.groupby("time").cumcount()
-            ticks["time_key"] = ticks["time"].astype("int64") * 1000 + ticks["seq"]
-            key = SeriesKey(BROKER_SOURCE, broker, "ticks", symbol)
-            columns = ["time", "time_key", "bid", "ask", "last", "volume", "volume_real", "flags",
-                       "server_time"]
-            _merge_partitioned(key, market_dir, ticks[columns], "time", "%Y-%m-%d", note)
-            report.ticks += len(ticks)
-        else:
-            spec = json.loads(path.read_text(encoding="utf-8"))
-            spec_dir = Path(market_dir) / BROKER_SOURCE / broker / "spec"
-            spec_dir.mkdir(parents=True, exist_ok=True)
-            with (spec_dir / f"{symbol}.jsonl").open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"imported_at": now.isoformat(), "spec": spec},
-                                        ensure_ascii=False, sort_keys=True) + "\n")
-            report.specs += 1
+        try:
+            # One damaged file must not hold up the files after it: it is set aside.
+            _import_file(path, kind, symbol, clock, measurements, market_dir, broker, note, now, report)
+        except Exception as exc:
+            report.failed.append((name, f"{type(exc).__name__}: {exc}"[:300]))
+            failed.append(path)
+            continue
         report.files += 1
         done.append(path)
+    stamp = now.strftime("%Y%m%d-%H%M%S")
     if archive and done:
-        target = folder / "imported" / now.strftime("%Y%m%d-%H%M%S")
+        target = folder / "imported" / stamp
         target.mkdir(parents=True, exist_ok=True)
         for path in done:
             path.replace(target / path.name)
+    if failed:
+        target = folder / "imported" / "failed" / stamp
+        target.mkdir(parents=True, exist_ok=True)
+        for path, (_, error) in zip(failed, report.failed, strict=True):
+            path.replace(target / path.name)
+            (target / (path.name + ".error.txt")).write_text(error + "\n", encoding="utf-8")
     return report
+
+
+def _import_file(path: Path, kind: str, symbol: str, clock: ServerClock, measurements, market_dir: Path,
+                 broker: str, note: dict, now: datetime, report: ImportReport) -> None:
+    if kind == "M1":
+        bars = read_bars(path, now=now)
+        bars["open_time"] = clock.to_utc(bars["server_time"]).astype("datetime64[ms, UTC]")
+        report.note_checks(_check_file_clock(clock, measurements, bars["open_time"], now))
+        report.dropped_ambiguous += int(bars["open_time"].isna().sum())
+        bars = bars.dropna(subset=["open_time"])
+        columns = ["open_time", "open", "high", "low", "close", "tick_volume", "spread",
+                   "real_volume", "server_time"]
+        key = SeriesKey(BROKER_SOURCE, broker, "klines", symbol, "1m")
+        _merge_partitioned(key, market_dir, bars[columns], "open_time", "%Y-%m", note)
+        report.bars += len(bars)
+    elif kind == "ticks":
+        ticks = read_ticks(path, now=now)
+        ticks["time"] = clock.to_utc(ticks["server_time"]).astype("datetime64[ms, UTC]")
+        report.note_checks(_check_file_clock(clock, measurements, ticks["time"], now))
+        report.dropped_ambiguous += int(ticks["time"].isna().sum())
+        ticks = ticks.dropna(subset=["time"])
+        # Several ticks can share a millisecond: keep them all, key by (time, sequence).
+        ticks["seq"] = ticks.groupby("time").cumcount()
+        ticks["time_key"] = ticks["time"].astype("int64") * 1000 + ticks["seq"]
+        key = SeriesKey(BROKER_SOURCE, broker, "ticks", symbol)
+        columns = ["time", "time_key", "bid", "ask", "last", "volume", "volume_real", "flags",
+                   "server_time"]
+        _merge_partitioned(key, market_dir, ticks[columns], "time", "%Y-%m-%d", note, unique_col="time_key")
+        report.ticks += len(ticks)
+    else:
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        spec_dir = Path(market_dir) / BROKER_SOURCE / broker / "spec"
+        spec_dir.mkdir(parents=True, exist_ok=True)
+        with (spec_dir / f"{symbol}.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"imported_at": now.isoformat(), "spec": spec},
+                                    ensure_ascii=False, sort_keys=True) + "\n")
+        report.specs += 1
 
 
 def latest_spec(market_dir: Path, symbol: str, broker: str = "mt5") -> dict | None:
@@ -306,5 +410,6 @@ def broker_key(symbol: str, dataset: str = "klines", broker: str = "mt5") -> Ser
 
 __all__ = [
     "ImportReport", "OffsetCheck", "ServerClock", "ServerTimeError", "broker_key", "import_folder",
-    "latest_spec", "read_bars", "read_server_time", "read_ticks", "verify_clock",
+    "latest_spec", "load_measurements", "read_bars", "read_server_time", "read_ticks", "relevant_measurements",
+    "verify_clock",
 ]

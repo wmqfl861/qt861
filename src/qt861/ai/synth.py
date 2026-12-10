@@ -3,8 +3,15 @@ decision time, updates the global state by difference, and produces the signals.
 
 Stability: the signal fields are sampled several times (``samples``, plan: 3) and the
 median is kept, because the current models accept no temperature setting. The first call
-also writes the state update; the extra samples answer the signal fields only. All calls
-share one cached prefix (system prompt plus context), so the extra samples cost little.
+also writes the state update; the extra samples are asked for the signal fields only.
+All calls send the same system prompt, context and output schema (changing the schema
+would invalidate the prompt cache), and the samples go out after the first call has
+written the cache, so they pay the cache-read price for the context.
+
+Order of writes: :meth:`Synthesizer.run` only calls the model. The caller freezes the
+signal first and then :meth:`Synthesizer.commit` stores the new state; a signal that is
+refused (a live row written too late) leaves the state as it was, so a retry does not
+apply the same update twice.
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ from ..clock import to_iso, utc_now
 from ..store.research_db import ResearchStore, StateVersion
 from .llm import LLMClient, LLMError, LLMRequest, clamp
 from .prompts import load_prompt
-from .schemas import REGIMES, STATE_SECTIONS, rebuild_schema, signals_only_schema, synth_schema
+from .schemas import REGIMES, STATE_SECTIONS, rebuild_schema, synth_schema
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +40,8 @@ TASK_UPDATE = (
 )
 TASK_SIGNALS = (
     "Task: signals only. Read the same context independently and give only the signal fields "
-    "and a short rationale for this decision. The state update is handled separately."
+    "and a short rationale for this decision. The state update is handled separately: leave "
+    "section_updates, thread_scores, evidence_event_ids and watch_next empty."
 )
 
 
@@ -82,6 +90,8 @@ class SynthOutcome:
     cost_usd: float
     synth_run_id: str
     evidence_event_ids: list[str] = field(default_factory=list)
+    #: The ``synth_runs`` record, stored by :meth:`Synthesizer.commit` or :meth:`Synthesizer.fail`.
+    record: dict = field(default_factory=dict)
 
 
 def median_signals(samples: Sequence[dict]) -> dict:
@@ -133,15 +143,18 @@ class Synthesizer:
         self._now = now
         self.prompt = load_prompt("synth")
 
-    def _request(self, context_json: str, task: str, purpose: str, schema: dict, max_tokens: int) -> LLMRequest:
+    def _request(self, context_json: str, task: str, purpose: str, max_tokens: int) -> LLMRequest:
+        # One schema for every call: a different output format would invalidate the cache.
         return LLMRequest(
             purpose=purpose, model=self.model, prompt_version=self.prompt.version, system=self.prompt.text,
             user=[{"type": "text", "text": context_json, "cache_control": {"type": "ephemeral"}},
                   {"type": "text", "text": task}],
-            schema=schema, effort=self.effort, max_tokens=max_tokens,
+            schema=synth_schema(), effort=self.effort, max_tokens=max_tokens,
         )
 
     def run(self, ctx: SynthContext) -> SynthOutcome:
+        """Call the model (main answer plus samples). Nothing is stored on success: see
+        :meth:`commit`. A failed main call is recorded and raised."""
         context_json = ctx.to_json()
         # A retry of a failed decision gets its own record: the table is append-only.
         attempt = self.research.synth_attempts(self.run_label, ctx.instrument, ctx.kind, ctx.decision_time) + 1
@@ -153,17 +166,18 @@ class Synthesizer:
             "input_json": context_json,
         }
         try:
-            main = self.llm.call(self._request(context_json, TASK_UPDATE, f"synth_{ctx.kind}", synth_schema(), 32_000))
+            main = self.llm.call(self._request(context_json, TASK_UPDATE, f"synth_{ctx.kind}", 32_000))
         except LLMError as exc:
             self.research.save_synth_run({**record, "created_at": to_iso(self._now()), "status": "failed",
                                           "error": str(exc)[:2000], "signal_run_id": None, "output_json": None})
             raise
         outputs, served, cost = [main.data], [main.served_model], main.cost_usd
         if self.samples > 1:
+            # Same system, context and schema as the main call, sent after it: cache reads.
             def sample(_):
                 try:
                     return self.llm.call(self._request(context_json, TASK_SIGNALS, f"synth_{ctx.kind}_sample",
-                                                       signals_only_schema(), 16_000))
+                                                       32_000))
                 except LLMError as exc:
                     logger.warning("extra synthesis sample failed: %s", exc)
                     return None
@@ -178,25 +192,33 @@ class Synthesizer:
         known_events = {e.get("event_id") for e in ctx.events}
         data = main.data or {}
         state, changelog = apply_updates(ctx.previous_state, data.get("section_updates") or [])
-        previous = self.research.state_as_of(self.run_label, ctx.instrument, ctx.decision_time)
+        # The version number is assigned when the state is stored.
         version = StateVersion(
-            instrument=ctx.instrument, version=(previous.version + 1) if previous else 1,
-            as_of=ctx.decision_time, state=state, changelog=changelog,
+            instrument=ctx.instrument, version=0, as_of=ctx.decision_time, state=state, changelog=changelog,
             changed_by=f"{ctx.kind}:{main.served_model}",
         )
         evidence = [e for e in data.get("evidence_event_ids") or [] if e in known_events]
-        with self.research.tx():
-            self.research.save_state(self.run_label, version, self._now())
-            self.research.save_synth_run({
-                **record, "created_at": to_iso(self._now()), "status": "ok", "error": None, "signal_run_id": None,
-                "output_json": json.dumps({"main": data, "samples": outputs[1:], "served_models": served,
-                                           "median": signals}, ensure_ascii=False),
-            })
+        record["output_json"] = json.dumps({"main": data, "samples": outputs[1:], "served_models": served,
+                                            "median": signals}, ensure_ascii=False)
         return SynthOutcome(
             state=version, signals=signals, main=data, samples=outputs, served_models=served,
             model_id=main.served_model, prompt_version=self.prompt.version, cost_usd=cost,
-            synth_run_id=synth_run_id, evidence_event_ids=evidence,
+            synth_run_id=synth_run_id, evidence_event_ids=evidence, record=record,
         )
+
+    def commit(self, outcome: SynthOutcome, signal_run_id: str | None) -> SynthOutcome:
+        """Store the new state and the run record, once the signal is frozen."""
+        with self.research.tx():
+            outcome.state = self.research.save_state(self.run_label, outcome.state, self._now())
+            self.research.save_synth_run({**outcome.record, "created_at": to_iso(self._now()), "status": "ok",
+                                          "error": None, "signal_run_id": signal_run_id})
+        return outcome
+
+    def fail(self, outcome: SynthOutcome, error: BaseException) -> None:
+        """The model answered but the signal could not be stored: keep the answer, not the state."""
+        self.research.save_synth_run({**outcome.record, "created_at": to_iso(self._now()), "status": "failed",
+                                      "error": f"signal not stored: {type(error).__name__}: {error}"[:2000],
+                                      "signal_run_id": None})
 
     def rebuild(self, ctx: SynthContext, rolling_state: dict) -> dict:
         """Weekly drift check: a fresh state from threads and data, compared with the rolling one."""
@@ -215,9 +237,8 @@ class Synthesizer:
         data = result.data or {}
         state = {section: str((data.get("state") or {}).get(section, ""))[:2000] for section in STATE_SECTIONS}
         label = f"{self.run_label}#rebuild"
-        previous = self.research.state_as_of(label, ctx.instrument, ctx.decision_time)
         self.research.save_state(label, StateVersion(
-            instrument=ctx.instrument, version=(previous.version + 1) if previous else 1, as_of=ctx.decision_time,
+            instrument=ctx.instrument, version=0, as_of=ctx.decision_time,
             state=state, changelog=data.get("divergences") or [], changed_by=f"rebuild:{result.served_model}",
         ), self._now())
         return {"state": state, "divergences": data.get("divergences") or [], "cost_usd": result.cost_usd}

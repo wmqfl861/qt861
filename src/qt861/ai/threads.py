@@ -104,7 +104,7 @@ class ThreadKeeper:
             for seed in todo:
                 key = str(seed["key"])
                 self.research.save_thread(self.run_label, ThreadVersion(
-                    thread_key=key, version=1, as_of=as_of, scope=str(seed.get("scope", "macro")),
+                    thread_key=key, version=0, as_of=as_of, scope=str(seed.get("scope", "macro")),
                     title=str(seed.get("title", key)), status="active", summary="", stance=0.0, weight=0.3,
                     heat=0.0, timeline=[], catalysts=[], changed_by="seed",
                 ), self._now())
@@ -204,7 +204,8 @@ class ThreadKeeper:
         if scope not in ("macro", instrument):
             scope = old.scope if old else instrument
         return ThreadVersion(
-            thread_key=key, version=(old.version + 1) if old else 1, as_of=as_of, scope=scope,
+            # version 0: the number is assigned when the version is stored
+            thread_key=key, version=0, as_of=as_of, scope=scope,
             title=str(raw.get("title") or (old.title if old else key))[:120], status=status,
             summary=str(raw.get("summary") or (old.summary if old else ""))[:1200],
             stance=clamp(raw.get("stance"), -1, 1, old.stance if old else 0.0),
@@ -224,7 +225,7 @@ class ThreadKeeper:
         if status == thread.status and abs(heat - thread.heat) < 0.05:
             return None
         return ThreadVersion(
-            thread_key=thread.thread_key, version=thread.version + 1, as_of=as_of, scope=thread.scope,
+            thread_key=thread.thread_key, version=0, as_of=as_of, scope=thread.scope,
             title=thread.title, status=status, summary=thread.summary, stance=thread.stance,
             weight=thread.weight * (0.7 if status != thread.status else 1.0), heat=heat,
             timeline=thread.timeline, catalysts=thread.catalysts, changed_by="rule: quiet thread",
